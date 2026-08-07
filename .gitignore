@@ -1,0 +1,23 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.DS_Store
+
+# External inputs and pretrained weights
+data/
+base_models/
+ref/
+
+# Generated experiment artifacts
+outputs/
+outputs_*/
+figures/
+reports/
+analysis/outputs/
+*.pt
+*.pth
+*.ckpt
+*.log

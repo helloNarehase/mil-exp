@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+set -euo pipefail
+source "$(dirname "$0")/_common.sh"
+
+OUTPUT_DIR="${FROZEN_OUTPUT_DIR:-$EXPERIMENT_ROOT/outputs}"
+
+for seed in ${SEEDS}; do
+  "$EXPERIMENT_PYTHON" -m mil.train \
+    --data-root "$DATA_ROOT" \
+    --output-dir "$OUTPUT_DIR" \
+    --encoders "${BACKBONE_ARGS[@]}" \
+    --models "${MIL_HEAD_ARGS[@]}" \
+    --epochs "$EPOCHS" \
+    --scheduler "$SCHEDULER" \
+    --objective "${OBJECTIVE_ARGS[@]}" \
+    --objective-weight "$OBJECTIVE_WEIGHT" \
+    --info-nce-temp "$INFO_NCE_TEMP" \
+    --info-nce-top-k-percent "$INFO_NCE_TOP_K_PERCENT" \
+    --lejepa-num-slices "$LEJEPA_NUM_SLICES" \
+    --seed "$seed"
+done

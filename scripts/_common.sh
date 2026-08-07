@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+EXPERIMENT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DEFAULT_CONFIG="$EXPERIMENT_ROOT/configs/default.env"
+
+if [[ -f "$DEFAULT_CONFIG" ]]; then
+  # shellcheck disable=SC1090
+  source "$DEFAULT_CONFIG"
+fi
+
+EXPERIMENT_PYTHON="${EXPERIMENT_PYTHON:-$EXPERIMENT_ROOT/.venv/bin/python}"
+DATA_ROOT="${DATA_ROOT:-$EXPERIMENT_ROOT/data}"
+
+if [[ ! -x "$EXPERIMENT_PYTHON" ]]; then
+  echo "Python executable not found: $EXPERIMENT_PYTHON" >&2
+  echo "Run 'uv sync --dev' or set EXPERIMENT_PYTHON." >&2
+  exit 2
+fi
+
+read -r -a BACKBONE_ARGS <<< "${BACKBONES}"
+read -r -a MIL_HEAD_ARGS <<< "${MIL_HEADS}"
+read -r -a DENSE_HEAD_ARGS <<< "${DENSE_HEADS}"
+read -r -a OBJECTIVE_ARGS <<< "${OBJECTIVES}"
