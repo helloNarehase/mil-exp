@@ -6,8 +6,7 @@ __pycache__/
 .ruff_cache/
 .DS_Store
 
-# External inputs and pretrained weights
-data/
+# External pretrained weights
 base_models/
 ref/
 

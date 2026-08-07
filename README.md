@@ -12,7 +12,7 @@ Standalone code for weakly supervised MIL localization experiments, LoRA adaptat
 - `analysis/analyze_regimes.py`: matched regime/backbone/head analysis.
 - `EXPERIMENT_MATRIX.md`: valid comparison blocks and metric definition.
 
-Generated data, checkpoints, pretrained weights, and reports are intentionally excluded from git.
+The extracted experiment dataset is versioned under `data/extracted/`. Generated checkpoints, pretrained weights, and reports remain excluded from git.
 
 ## Setup
 
@@ -20,10 +20,9 @@ Generated data, checkpoints, pretrained weights, and reports are intentionally e
 uv sync --dev
 ```
 
-Place or symlink the external assets at:
+The dataset is already included. Place or symlink only the external encoder assets at:
 
 ```text
-data/extracted/
 base_models/
 ```
 
@@ -31,7 +30,15 @@ The dataset must contain the existing annotation and image layout expected by `m
 
 ## Run experiments
 
-Review `configs/default.env`, then run one regime at a time:
+Run the complete reproducible pipeline—environment sync, every regime, and analysis—with:
+
+```bash
+./run_exp.sh
+```
+
+The default seed order is `42 24 12` for frozen, online-frozen, upper-bound, and both LoRA ranks. Override it consistently with `SEEDS`, for example `SEEDS="42" ./run_exp.sh`.
+
+To run one regime at a time, review `configs/default.env`, then use:
 
 ```bash
 ./scripts/run_frozen.sh

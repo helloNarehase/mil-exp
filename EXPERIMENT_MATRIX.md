@@ -4,10 +4,10 @@ The comparison is hierarchical because the head definitions are nested inside th
 
 | Regime | Supervision | Backbone state | Compatible heads | Repeated seeds |
 |---|---|---|---|---:|
-| `fz` | image labels | frozen, cached features | ABMIL, TransMIL | 5 |
-| `online-frozen` | image labels | frozen, online runner | ABMIL, TransMIL | configurable |
-| `lora4`, `lora8` | image labels | LoRA adapters | ABMIL, TransMIL | currently 1 |
-| `upperbound` | dense masks | frozen feature encoder | patchseg, DPT | 5 |
+| `fz` | image labels | frozen, cached features | ABMIL, TransMIL | 3: 42, 24, 12 |
+| `online-frozen` | image labels | frozen, online runner | ABMIL, TransMIL | 3: 42, 24, 12 |
+| `lora4`, `lora8` | image labels | LoRA adapters | ABMIL, TransMIL | 3: 42, 24, 12 |
+| `upperbound` | dense masks | frozen feature encoder | patchseg, DPT | 3: 42, 24, 12 |
 
 Primary endpoint: positive-sample test pixel IoU at the pixel threshold selected on validation.
 
