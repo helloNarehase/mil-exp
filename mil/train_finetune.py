@@ -16,7 +16,7 @@ from .lora import inject_lora, mark_lora_trainable, trainable_parameter_count
 from .metrics import best_threshold, threshold_iou
 from .models import build_head
 from .train import build_lejepa_loss, info_nce_loss
-from .utils import auto_device, ensure_dir, project_root, seed_everything
+from .utils import auto_device, ensure_dir, merge_json_results, project_root, seed_everything
 
 
 class ImageMILModel(nn.Module):
@@ -467,6 +467,10 @@ def run_experiment(
             return completed
 
     train_loader, val_loader, test_loader = loaders
+    if train_loader.generator is not None:
+        # Every head/objective/rank combination receives the same deterministic
+        # sample order for a given experiment seed.
+        train_loader.generator.manual_seed(args.seed)
     model, model_meta = configure_model(encoder_name, model_name, tuning, device)
     optimizer = optimizer_for(model, tuning, args)
 
@@ -639,8 +643,7 @@ def main() -> None:
                     results.append(run_experiment(encoder_name, model_name, tuning, objective, loaders, metadata, args, device))
 
     summary_path = args.output_dir / "summary.json"
-    with summary_path.open("w", encoding="utf-8") as f:
-        json.dump(results, f, indent=2)
+    merge_json_results(summary_path, results)
     print(f"wrote {summary_path}", flush=True)
 
 

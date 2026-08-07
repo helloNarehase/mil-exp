@@ -15,8 +15,8 @@ uv sync --dev --frozen
 echo "[2/4] Preparing official pretrained model code and weights"
 "$EXPERIMENT_ROOT/scripts/setup_models.sh"
 
-echo "[3/4] Running all experiment regimes with seeds: $SEEDS (fixed split seed: $SPLIT_SEED)"
-"$EXPERIMENT_ROOT/scripts/run_all.sh"
+echo "[3/4] Auto-detecting GPUs and scheduling experiment jobs"
+"$EXPERIMENT_PYTHON" "$EXPERIMENT_ROOT/scripts/run_parallel.py"
 
 echo "[4/4] Building analysis and the single experiment_results.json package"
 "$EXPERIMENT_ROOT/scripts/analyze_regimes.sh"

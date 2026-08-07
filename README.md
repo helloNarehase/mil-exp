@@ -7,6 +7,7 @@ Standalone code for weakly supervised MIL localization experiments, LoRA adaptat
 - `mil/`: training, evaluation, model, encoder, metric, and reporting modules.
 - `scripts/run_frozen.sh`: cached-feature frozen-backbone MIL grid.
 - `scripts/run_online_frozen.sh`: frozen backbone through the same online runner used by LoRA.
+- `scripts/run_parallel.py`: automatic, memory-aware multi-GPU job scheduler.
 - `scripts/run_lora.sh`: LoRA rank-4 and rank-8 grid.
 - `scripts/run_upperbound.sh`: dense-mask patchseg/DPT reference grid.
 - `scripts/setup_models.sh`: official EUPE/TIPSv2 repositories and required weights.
@@ -37,17 +38,41 @@ repository license before running the downloader.
 
 ## Run experiments
 
-Run the complete reproducible pipeline—environment sync, every regime, and analysis—with:
+Run the complete reproducible pipeline—environment sync, enabled regimes, and analysis—with:
 
 ```bash
 ./run_exp.sh
 ```
 
-The default experiment seed order is `42 24 12` for frozen, online-frozen,
-upper-bound, and both LoRA ranks. Dataset membership is deliberately independent
+The default experiment seed order is `42 24 12` for frozen, upper-bound, and
+both LoRA ranks. Online Frozen is disabled by default. Dataset membership is deliberately independent
 of those seeds: train/validation/test use one stratified split generated with
 `SPLIT_SEED=1234`, and validation/test loaders never shuffle. Override experiment
 seeds with `SEEDS`, for example `SEEDS="42" ./run_exp.sh`.
+
+`run_exp.sh` queries `nvidia-smi` and dynamically dispatches jobs to every visible
+GPU. Frozen feature/cache jobs finish first; then LoRA and upper-bound jobs share
+the GPU pool. High-memory TIPSv2/PE-Lang LoRA jobs and the PE-Lang feature cache
+require a GPU with at least 40 GB and are therefore routed to RTX 6000 Ada devices, while an RTX 3090 continues
+with lower-memory jobs. Faster GPUs receive the next compatible job whenever they
+finish. If a 3090 job reports CUDA OOM, it is retried once on a larger-memory GPU.
+Per-job logs are written under `logs/parallel/`.
+
+The default plan contains 420 completed model runs: 126 Frozen Cached, 252 LoRA,
+and 42 Upperbound. The scheduler groups these into 7 backbone-level frozen jobs
+followed by 42 dynamically assigned backbone/seed LoRA and Upperbound jobs.
+
+Limit scheduling to selected physical GPU indices when needed:
+
+```bash
+MIL_GPU_IDS="0,1,2" ./run_exp.sh
+```
+
+Inspect the detected GPUs and complete job plan without starting training:
+
+```bash
+uv run python scripts/run_parallel.py --dry-run
+```
 
 To run one regime at a time, review `configs/default.env`, then use:
 
@@ -60,7 +85,7 @@ To run one regime at a time, review `configs/default.env`, then use:
 For a matched frozen-versus-LoRA runner comparison:
 
 ```bash
-BACKBONES="tipsv2" MIL_HEADS="abmil" OBJECTIVES="none" ./scripts/run_online_frozen.sh
+RUN_ONLINE_FROZEN=1 ./run_exp.sh
 ```
 
 Every setting can be overridden as an environment variable without editing the runner. For example:

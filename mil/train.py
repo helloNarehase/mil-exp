@@ -24,7 +24,7 @@ from .data import (
 from .encoders import available_encoders, build_encoder, requested_encoder_specs
 from .metrics import best_threshold, threshold_iou
 from .models import build_head
-from .utils import auto_device, ensure_dir, project_root, seed_everything
+from .utils import auto_device, ensure_dir, merge_json_results, project_root, seed_everything
 
 
 def parse_args() -> argparse.Namespace:
@@ -566,8 +566,7 @@ def main() -> None:
                 results.append(run_experiment(encoder_name, model_name, objective, cache, args, device))
 
     summary_path = args.output_dir / "summary.json"
-    with summary_path.open("w", encoding="utf-8") as f:
-        json.dump(results, f, indent=2)
+    merge_json_results(summary_path, results)
     print(f"wrote {summary_path}", flush=True)
 
 
