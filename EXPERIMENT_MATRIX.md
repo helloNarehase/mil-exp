@@ -11,4 +11,8 @@ The comparison is hierarchical because the head definitions are nested inside th
 
 Primary endpoint: positive-sample test pixel IoU at the pixel threshold selected on validation.
 
+All rows use the same stratified 60/20/20 train/validation/test membership generated
+once from split seed `1234`. The repeated seeds affect model initialization, training
+shuffle, augmentation, and optimization only; they never change validation or test membership.
+
 Do not pool ABMIL/TransMIL with patchseg/DPT as one common `head` factor. Compare heads within their compatible regime, then compare backbones and objectives inside that block. For LoRA-versus-frozen analysis, match backbone, MIL head, objective, and seed.

@@ -15,6 +15,7 @@ from torch import nn
 from torch.utils.data import DataLoader, Dataset
 
 from .data import (
+    DEFAULT_SPLIT_SEED,
     FeatureDataset,
     build_mask_by_image,
     build_records,
@@ -222,14 +223,18 @@ def source_label(summary_path: Path, root: Path) -> str:
 def find_feature_cache(root: Path, summary_path: Path, row: dict[str, Any]) -> Path:
     encoder = row["encoder"]
     seed = int(row["seed"])
+    split_seed = int(row.get("split_seed", DEFAULT_SPLIT_SEED))
     image_size = int(row["img_size"])
-    name = f"{encoder}_img{image_size}_seed{seed}.pt"
+    name = f"{encoder}_img{image_size}_split{split_seed}.pt"
+    legacy_name = f"{encoder}_img{image_size}_seed{seed}.pt"
     candidates = [
         summary_path.parent / "features" / name,
         root / "outputs" / "features" / name,
+        summary_path.parent / "features" / legacy_name,
+        root / "outputs" / "features" / legacy_name,
     ]
     if "upperbound_seed" in summary_path.parent.name:
-        candidates.append(root / "outputs_multiseed" / f"frozen_seed{seed}" / "features" / name)
+        candidates.append(root / "outputs_multiseed" / f"frozen_seed{seed}" / "features" / legacy_name)
     for candidate in candidates:
         if candidate.exists():
             return candidate
@@ -418,7 +423,8 @@ def evaluate_seg_features(
 def load_feature_cache(root: Path, summary_path: Path, row: dict[str, Any], data_root: Path) -> tuple[dict[str, Any], Path]:
     cache_path = find_feature_cache(root, summary_path, row)
     cache = torch.load(cache_path, map_location="cpu", weights_only=False)
-    cache = ensure_pixel_masks_in_cache(cache, data_root, int(row["seed"]), cache_path=None)
+    split_seed = int(row.get("split_seed", DEFAULT_SPLIT_SEED))
+    cache = ensure_pixel_masks_in_cache(cache, data_root, split_seed, cache_path=None)
     return cache, cache_path
 
 
@@ -518,10 +524,11 @@ def evaluate_one(
     pixel_mask_scale: int,
 ) -> dict[str, Any]:
     seed_everything(int(row["seed"]))
+    split_seed = int(row.get("split_seed", DEFAULT_SPLIT_SEED))
     if group == "frozen":
         cache, cache_path = load_feature_cache(root, summary_path, row, data_root)
         eval_mask_size = int(cache["img_size"]) * pixel_mask_scale
-        cache = with_scaled_pixel_masks(cache, data_root, int(row["seed"]), eval_mask_size)
+        cache = with_scaled_pixel_masks(cache, data_root, split_seed, eval_mask_size)
         val_loader, test_loader = feature_loaders(cache, batch_size, num_workers)
         model = build_head(row["model"], input_dim=int(cache["feature_dim"]))
         state = torch.load(checkpoint, map_location="cpu", weights_only=True)
@@ -548,7 +555,7 @@ def evaluate_one(
         val_loader, test_loader, metadata = pixel_loaders_for_finetune(
             data_root,
             row["encoder"],
-            int(row["seed"]),
+            split_seed,
             batch_size,
             num_workers,
             pixel_mask_scale,
@@ -567,7 +574,7 @@ def evaluate_one(
 
     cache, cache_path = load_feature_cache(root, summary_path, row, data_root)
     eval_mask_size = int(cache["img_size"]) * pixel_mask_scale
-    cache = with_scaled_pixel_masks(cache, data_root, int(row["seed"]), eval_mask_size)
+    cache = with_scaled_pixel_masks(cache, data_root, split_seed, eval_mask_size)
     val_loader, test_loader = feature_loaders(cache, batch_size, num_workers)
     model = build_legacy_or_current_seg_head(row, cache, checkpoint)
     model.to(device)

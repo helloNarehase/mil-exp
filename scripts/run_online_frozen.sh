@@ -22,5 +22,6 @@ for seed in ${SEEDS}; do
     --lejepa-num-slices "$LEJEPA_NUM_SLICES" \
     --save-checkpoints \
     --skip-completed \
+    --split-seed "$SPLIT_SEED" \
     --seed "$seed"
 done

@@ -9,6 +9,7 @@ Standalone code for weakly supervised MIL localization experiments, LoRA adaptat
 - `scripts/run_online_frozen.sh`: frozen backbone through the same online runner used by LoRA.
 - `scripts/run_lora.sh`: LoRA rank-4 and rank-8 grid.
 - `scripts/run_upperbound.sh`: dense-mask patchseg/DPT reference grid.
+- `scripts/setup_models.sh`: official EUPE/TIPSv2 repositories and required weights.
 - `analysis/analyze_regimes.py`: matched regime/backbone/head analysis.
 - `EXPERIMENT_MATRIX.md`: valid comparison blocks and metric definition.
 
@@ -20,13 +21,18 @@ The extracted experiment dataset is versioned under `data/extracted/`. Generated
 uv sync --dev
 ```
 
-The dataset is already included. Place or symlink only the external encoder assets at:
+The dataset is already included. `run_exp.sh` automatically clones the official
+[EUPE](https://github.com/facebookresearch/EUPE) and
+[TIPSv2](https://github.com/google-deepmind/tips) repositories and downloads only
+the ViT-B checkpoints used by this project into:
 
 ```text
 base_models/
 ```
 
-The dataset must contain the existing annotation and image layout expected by `mil.data`. Encoder-specific local checkpoints belong under `base_models/`.
+The other timm backbones download their pretrained weights on first use. EUPE weights
+are distributed under Meta's FAIR Noncommercial Research License; review the official
+repository license before running the downloader.
 
 ## Run experiments
 
@@ -36,7 +42,11 @@ Run the complete reproducible pipeline—environment sync, every regime, and ana
 ./run_exp.sh
 ```
 
-The default seed order is `42 24 12` for frozen, online-frozen, upper-bound, and both LoRA ranks. Override it consistently with `SEEDS`, for example `SEEDS="42" ./run_exp.sh`.
+The default experiment seed order is `42 24 12` for frozen, online-frozen,
+upper-bound, and both LoRA ranks. Dataset membership is deliberately independent
+of those seeds: train/validation/test use one stratified split generated with
+`SPLIT_SEED=1234`, and validation/test loaders never shuffle. Override experiment
+seeds with `SEEDS`, for example `SEEDS="42" ./run_exp.sh`.
 
 To run one regime at a time, review `configs/default.env`, then use:
 

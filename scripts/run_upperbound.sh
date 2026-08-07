@@ -14,5 +14,6 @@ for seed in ${SEEDS}; do
     --heads "${DENSE_HEAD_ARGS[@]}" \
     --epochs "$EPOCHS" \
     --scheduler "$SCHEDULER" \
+    --split-seed "$SPLIT_SEED" \
     --seed "$seed"
 done

@@ -40,6 +40,7 @@ class EncoderSpec:
 
 def requested_encoder_specs() -> dict[str, EncoderSpec]:
     root = project_root()
+    base_models_root = Path(os.environ.get("BASE_MODELS_ROOT", root / "base_models")).expanduser().resolve()
     return {
         "eupe_vitb16": EncoderSpec(
             name="eupe_vitb16",
@@ -50,8 +51,8 @@ def requested_encoder_specs() -> dict[str, EncoderSpec]:
             image_size=256,
             mean=(0.485, 0.456, 0.406),
             std=(0.229, 0.224, 0.225),
-            repo_dir=root / "base_models" / "eupe" / "EUPE",
-            weights_path=root / "base_models" / "eupe" / "weights" / "EUPE-ViT-B.pt",
+            repo_dir=base_models_root / "eupe" / "EUPE",
+            weights_path=base_models_root / "eupe" / "weights" / "EUPE-ViT-B.pt",
         ),
         "dinov3": EncoderSpec(
             name="dinov3",
@@ -72,9 +73,8 @@ def requested_encoder_specs() -> dict[str, EncoderSpec]:
             image_size=448,
             mean=(0.0, 0.0, 0.0),
             std=(1.0, 1.0, 1.0),
-            repo_dir=root / "base_models" / "tipsv2",
-            weights_path=root
-            / "base_models"
+            repo_dir=base_models_root / "tipsv2",
+            weights_path=base_models_root
             / "tipsv2"
             / "tips"
             / "pytorch"

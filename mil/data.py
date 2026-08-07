@@ -16,6 +16,7 @@ from torchvision.transforms import v2
 
 
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".tif", ".tiff"}
+DEFAULT_SPLIT_SEED = 1234
 
 
 @dataclass(frozen=True)
@@ -315,17 +316,20 @@ def _resolve_split_source(data_root: Path, labels_by_name: dict[str, int], seed:
     folder_splits = _split_dirs(data_root)
     if folder_splits:
         return folder_splits, "folders"
-    return _stratified_fallback_split(labels_by_name, seed), "stratified_6_2_2_fallback"
+    return _stratified_fallback_split(labels_by_name, seed), f"stratified_6_2_2_fallback_seed{seed}"
 
 
-def build_records(data_root: Path, seed: int) -> tuple[list[TileRecord], dict[str, object], str]:
+def build_records(
+    data_root: Path,
+    split_seed: int = DEFAULT_SPLIT_SEED,
+) -> tuple[list[TileRecord], dict[str, object], str]:
     annotation_path = find_annotation_path(data_root)
     image_root = find_image_root(data_root)
     coco = load_coco_annotations(annotation_path)
 
     images = coco["images"]
     labels_by_name = {image["file_name"]: int(image["binary_label"]) for image in images}
-    splits, split_source = _resolve_split_source(data_root, labels_by_name, seed)
+    splits, split_source = _resolve_split_source(data_root, labels_by_name, split_seed)
     image_paths = {path.name: path for path in image_root.rglob("*") if path.suffix.lower() in IMAGE_SUFFIXES}
 
     records: list[TileRecord] = []

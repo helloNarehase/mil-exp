@@ -10,7 +10,7 @@ import torch
 from torch import nn
 from torch.utils.data import DataLoader
 
-from .data import AugmentationConfig, TileMILDataset, build_mask_by_image, build_records
+from .data import DEFAULT_SPLIT_SEED, AugmentationConfig, TileMILDataset, build_mask_by_image, build_records
 from .encoders import available_encoders, build_encoder, requested_encoder_specs
 from .lora import inject_lora, mark_lora_trainable, trainable_parameter_count
 from .metrics import best_threshold, threshold_iou
@@ -57,6 +57,12 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--epochs", type=int, default=10)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--split-seed",
+        type=int,
+        default=DEFAULT_SPLIT_SEED,
+        help="Fixed seed used only for the stratified train/val/test split.",
+    )
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--grad-accum-steps", type=int, default=1, help="Number of micro-batches to accumulate before each optimizer step.")
     parser.add_argument(
@@ -176,7 +182,7 @@ def build_loaders(
 ) -> tuple[DataLoader, DataLoader, DataLoader, dict[str, Any]]:
     spec = requested_encoder_specs()[encoder_name]
     batch_size = batch_size_for_encoder(args, encoder_name)
-    records, coco, split_source = build_records(args.data_root, args.seed)
+    records, coco, split_source = build_records(args.data_root, args.split_seed)
     masks_by_image = build_mask_by_image(coco)
     grid_size = grid_size_for_encoder(encoder_name)
     train_augmentation = AugmentationConfig(
@@ -222,6 +228,7 @@ def build_loaders(
     )
     metadata = {
         "split_source": split_source,
+        "split_seed": args.split_seed,
         "grid_size": grid_size,
         "img_size": spec.image_size,
         "feature_dim": spec.feature_dim,
@@ -539,6 +546,7 @@ def run_experiment(
         "tuning": tuning,
         "training_regime": "no_backbone_fine_tuning" if tuning == "frozen" else "backbone_adaptation",
         "seed": args.seed,
+        "split_seed": args.split_seed,
         "epochs": args.epochs,
         "optimizer": "AdamW",
         "scheduler": args.scheduler,

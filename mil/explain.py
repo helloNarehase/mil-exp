@@ -10,7 +10,7 @@ import numpy as np
 import torch
 from PIL import Image
 
-from .data import TileRecord, build_records, make_image_transform
+from .data import DEFAULT_SPLIT_SEED, TileRecord, build_records, make_image_transform
 from .encoders import requested_encoder_specs
 from .metrics import binary_iou, minmax_normalize
 from .models import build_head
@@ -30,6 +30,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-samples", type=int, default=0, help="0 means all samples in the split.")
     parser.add_argument("--image-size", type=int, default=512, help="Overlay export size.")
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--split-seed", type=int, default=DEFAULT_SPLIT_SEED)
     return parser.parse_args()
 
 
@@ -94,8 +95,8 @@ def split_records(records: list[TileRecord], split: str, max_samples: int) -> li
     return selected
 
 
-def frozen_cache_path(output_dir: Path, encoder: str, img_size: int, seed: int) -> Path:
-    return output_dir / "features" / f"{encoder}_img{img_size}_seed{seed}.pt"
+def frozen_cache_path(output_dir: Path, encoder: str, img_size: int, split_seed: int) -> Path:
+    return output_dir / "features" / f"{encoder}_img{img_size}_split{split_seed}.pt"
 
 
 def gradcam_from_features(head: torch.nn.Module, features: torch.Tensor, device: torch.device) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
@@ -197,7 +198,8 @@ def export_frozen_run(
     run_key = f"frozen_{encoder}_{model_name}"
     run_src = args.frozen_dir / "runs" / f"{encoder}_{model_name}_seed{result['seed']}"
     head_path = run_src / "best_head.pt"
-    cache_path = frozen_cache_path(args.frozen_dir, encoder, int(result["img_size"]), int(result["seed"]))
+    split_seed = int(result.get("split_seed", args.split_seed))
+    cache_path = frozen_cache_path(args.frozen_dir, encoder, int(result["img_size"]), split_seed)
     run_out = ensure_dir(args.output_dir / "frozen" / f"{encoder}_{model_name}")
     if not head_path.exists() or not cache_path.exists():
         return {"run": run_key, "status": "missing_checkpoint_or_cache", "path": str(run_out)}
@@ -252,7 +254,12 @@ def export_finetune_run(
     spec = requested_encoder_specs()[encoder]
     transform = make_image_transform(spec.image_size, spec.mean, spec.std)
     cache = torch.load(
-        args.frozen_dir / "features" / f"{encoder}_img{spec.image_size}_seed{result['seed']}.pt",
+        frozen_cache_path(
+            args.frozen_dir,
+            encoder,
+            spec.image_size,
+            int(result.get("split_seed", args.split_seed)),
+        ),
         map_location="cpu",
         weights_only=False,
     )
@@ -323,7 +330,7 @@ def main() -> None:
     seed_everything(args.seed)
     device = auto_device()
     ensure_dir(args.output_dir)
-    records, _, _ = build_records(args.data_root, args.seed)
+    records, _, _ = build_records(args.data_root, args.split_seed)
     selected = split_records(records, args.split, args.max_samples)
     records_by_name = {record.file_name: record for record in records}
 

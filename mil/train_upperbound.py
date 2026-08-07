@@ -11,7 +11,7 @@ import torch.nn.functional as F
 from torch import nn
 from torch.utils.data import DataLoader
 
-from .data import FeatureDataset
+from .data import DEFAULT_SPLIT_SEED, FeatureDataset
 from .encoders import available_encoders
 from .metrics import best_threshold, threshold_iou
 from .models import build_seg_head
@@ -28,6 +28,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--heads", nargs="+", default=["dpt"], choices=["patchseg", "dpt"])
     parser.add_argument("--epochs", type=int, default=10)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--split-seed",
+        type=int,
+        default=DEFAULT_SPLIT_SEED,
+        help="Fixed seed used only for the stratified train/val/test split.",
+    )
     parser.add_argument("--img-size", type=int, default=0)
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--feature-batch-size", type=int, default=4)
@@ -53,6 +59,7 @@ def feature_args(args: argparse.Namespace) -> argparse.Namespace:
         output_dir=args.feature_dir,
         img_size=args.img_size,
         seed=args.seed,
+        split_seed=args.split_seed,
         force_cache=args.force_cache,
         feature_batch_size=args.feature_batch_size,
         num_workers=args.num_workers,
@@ -280,6 +287,7 @@ def run_experiment(
         "supervision": "pixel_segmentation_mask" if head_name == "dpt" else "patch_segmentation_mask",
         "mask_target": target_key,
         "seed": args.seed,
+        "split_seed": args.split_seed,
         "epochs": args.epochs,
         "optimizer": "AdamW",
         "scheduler": args.scheduler,

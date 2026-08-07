@@ -12,6 +12,7 @@ from torch import nn
 from torch.utils.data import DataLoader
 
 from .data import (
+    DEFAULT_SPLIT_SEED,
     FeatureDataset,
     TileImageDataset,
     build_mask_by_image,
@@ -34,6 +35,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--models", nargs="+", default=["abmil", "transmil"])
     parser.add_argument("--epochs", type=int, default=10)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--split-seed",
+        type=int,
+        default=DEFAULT_SPLIT_SEED,
+        help="Fixed seed used only for the stratified train/val/test split.",
+    )
     parser.add_argument("--img-size", type=int, default=0, help="Override encoder-native image size when > 0.")
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--feature-batch-size", type=int, default=4)
@@ -129,15 +136,20 @@ def _collate_features(batch: list[dict[str, object]]) -> dict[str, object]:
     return output
 
 
-def feature_cache_path(output_dir: Path, encoder_name: str, img_size: int, seed: int) -> Path:
-    return output_dir / "features" / f"{encoder_name}_img{img_size}_seed{seed}.pt"
+def feature_cache_path(output_dir: Path, encoder_name: str, img_size: int, split_seed: int) -> Path:
+    return output_dir / "features" / f"{encoder_name}_img{img_size}_split{split_seed}.pt"
 
 
-def ensure_pixel_masks_in_cache(cache: dict[str, Any], data_root: Path, seed: int, cache_path: Path | None = None) -> dict[str, Any]:
+def ensure_pixel_masks_in_cache(
+    cache: dict[str, Any],
+    data_root: Path,
+    split_seed: int,
+    cache_path: Path | None = None,
+) -> dict[str, Any]:
     if "pixel_masks" in cache:
         return cache
 
-    records, coco, _ = build_records(data_root, seed)
+    records, coco, _ = build_records(data_root, split_seed)
     records_by_name = {record.file_name: record for record in records}
     masks_by_image = build_mask_by_image(coco)
     image_size = int(cache["img_size"])
@@ -219,13 +231,13 @@ def extract_or_load_features(
     image_size = args.img_size if args.img_size > 0 else spec.image_size
     if spec.source == "tipsv2" and image_size != spec.image_size:
         raise ValueError("TIPSv2 checkpoint positional embeddings require the native 448 px image size.")
-    cache_path = feature_cache_path(args.output_dir, encoder_name, image_size, args.seed)
+    cache_path = feature_cache_path(args.output_dir, encoder_name, image_size, args.split_seed)
     if cache_path.exists() and not args.force_cache:
         cache = torch.load(cache_path, map_location="cpu", weights_only=False)
-        return ensure_pixel_masks_in_cache(cache, args.data_root, args.seed, cache_path=cache_path)
+        return ensure_pixel_masks_in_cache(cache, args.data_root, args.split_seed, cache_path=cache_path)
 
     encoder, spec = build_encoder(encoder_name)
-    records, coco, split_source = build_records(args.data_root, args.seed)
+    records, coco, split_source = build_records(args.data_root, args.split_seed)
     encoder.to(device)
     encoder.eval()
 
@@ -271,6 +283,7 @@ def extract_or_load_features(
         "file_names": file_names,
         "splits": [record.split for record in records],
         "split_source": split_source,
+        "split_seed": args.split_seed,
     }
     ensure_dir(cache_path.parent)
     torch.save(cache, cache_path)
@@ -491,6 +504,7 @@ def run_experiment(
         "encoder": encoder_name,
         "model": model_name,
         "seed": args.seed,
+        "split_seed": args.split_seed,
         "epochs": args.epochs,
         "optimizer": "AdamW",
         "scheduler": args.scheduler,
