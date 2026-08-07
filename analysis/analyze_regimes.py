@@ -12,13 +12,13 @@ from typing import Any, Iterable
 
 
 FROZEN_PATTERN = re.compile(
-    r"^(?P<backbone>.+)_(?P<head>abmil|transmil)_(?P<objective>none|nce|lejepa)_seed(?P<seed>\d+)$"
+    r"^(?P<backbone>.+)_(?P<head>abmil|transmil)_(?P<objective>none|nce|nce_balanced|lejepa)_seed(?P<seed>\d+)$"
 )
 UPPER_PATTERN = re.compile(
     r"^(?P<backbone>.+)_(?P<head>dpt|patchseg)_seed(?P<seed>\d+)$"
 )
 LORA_PATTERN = re.compile(
-    r"^(?P<backbone>.+)_(?P<head>abmil|transmil)_lora(?P<rank>4|8)_(?P<objective>none|nce|lejepa)_seed(?P<seed>\d+)$"
+    r"^(?P<backbone>.+)_(?P<head>abmil|transmil)_lora(?P<rank>4|8)_(?P<objective>none|nce|nce_balanced|lejepa)_seed(?P<seed>\d+)$"
 )
 
 RESULT_ROOTS = (
@@ -79,6 +79,10 @@ def build_results_package(root: Path, analysis: dict[str, Any]) -> dict[str, Any
             "split_seeds": split_seeds,
             "split_is_fixed": len(split_seeds) == 1,
             "primary_endpoint": "positive-sample test pixel IoU at validation-selected threshold",
+            "nce_variants": {
+                "nce": "seeded_random_without_replacement",
+                "nce_balanced": "balanced_50_50_with_epoch_resampling",
+            },
         },
         "coverage": {
             "run_count": len(runs),

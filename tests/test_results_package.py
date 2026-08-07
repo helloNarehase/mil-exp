@@ -39,6 +39,10 @@ def test_package_collects_all_regimes_and_preserves_metrics(tmp_path: Path) -> N
         "split_seeds": [1234],
         "split_is_fixed": True,
         "primary_endpoint": "positive-sample test pixel IoU at validation-selected threshold",
+        "nce_variants": {
+            "nce": "seeded_random_without_replacement",
+            "nce_balanced": "balanced_50_50_with_epoch_resampling",
+        },
     }
     assert package["coverage"] == {
         "run_count": 4,

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from mil.data import DEFAULT_SPLIT_SEED, StratifiedBatchSampler, _stratified_fallback_split
+from mil.data import BalancedBatchSampler, DEFAULT_SPLIT_SEED, _stratified_fallback_split
 
 
 def test_default_split_seed_is_fixed() -> None:
@@ -25,21 +25,23 @@ def test_split_membership_is_deterministic_for_seed_1234() -> None:
     assert not (first["val"] & first["test"])
 
 
-def test_stratified_batches_use_every_sample_once_and_mix_classes() -> None:
+def test_balanced_batches_have_equal_class_draws() -> None:
     labels = [0] * 21 + [1] * 107
-    sampler = StratifiedBatchSampler(labels, batch_size=8, seed=42)
+    sampler = BalancedBatchSampler(labels, batch_size=8, seed=42)
 
     batches = list(sampler)
 
     assert len(batches) == 16
     assert all(len(batch) == 8 for batch in batches)
-    assert sorted(index for batch in batches for index in batch) == list(range(128))
-    assert all({labels[index] for index in batch} == {0, 1} for batch in batches)
+    assert all([labels[index] for index in batch].count(0) == 4 for batch in batches)
+    assert all([labels[index] for index in batch].count(1) == 4 for batch in batches)
+    assert sum(labels[index] == 0 for batch in batches for index in batch) == 64
+    assert sum(labels[index] == 1 for batch in batches for index in batch) == 64
 
 
-def test_stratified_batch_order_is_reproducible_after_reset() -> None:
+def test_balanced_batch_order_is_reproducible_after_reset() -> None:
     labels = [0] * 21 + [1] * 107
-    sampler = StratifiedBatchSampler(labels, batch_size=8, seed=24)
+    sampler = BalancedBatchSampler(labels, batch_size=8, seed=24)
     first = list(sampler)
 
     sampler.reset(24)

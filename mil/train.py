@@ -14,7 +14,7 @@ from torch.utils.data import DataLoader
 from .data import (
     DEFAULT_SPLIT_SEED,
     FeatureDataset,
-    StratifiedBatchSampler,
+    BalancedBatchSampler,
     TileImageDataset,
     build_mask_by_image,
     build_records,
@@ -54,9 +54,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--objective",
         nargs="+",
-        choices=["none", "nce", "nec", "lejepa"],
+        choices=["none", "nce", "nec", "nce_balanced", "lejepa"],
         default=["none"],
-        help="Auxiliary training objectives to sweep: none, nce/nec, and/or lejepa.",
+        help="Sweep none, seeded-shuffle NCE, balanced-batch NCE, and/or LeJEPA.",
     )
     parser.add_argument("--objective-weight", type=float, default=0.1, help="Weight for the selected auxiliary objective.")
     parser.add_argument(
@@ -108,11 +108,12 @@ def parse_args() -> argparse.Namespace:
         args.objective_weight = args.info_nce_weight
     if args.objective_weight < 0.0:
         parser.error("--objective-weight must be >= 0.")
-    if "nce" in args.objectives and args.objective_weight > 0.0 and args.info_nce_temp <= 0.0:
+    nce_enabled = any(objective.startswith("nce") for objective in args.objectives)
+    if nce_enabled and args.objective_weight > 0.0 and args.info_nce_temp <= 0.0:
         parser.error("--info-nce-temp must be > 0 when NCE is enabled.")
-    if "nce" in args.objectives and args.objective_weight > 0.0 and not 0.0 < args.info_nce_top_k_percent <= 1.0:
+    if nce_enabled and args.objective_weight > 0.0 and not 0.0 < args.info_nce_top_k_percent <= 1.0:
         parser.error("--info-nce-top-k-percent must be in (0, 1] when NCE is enabled.")
-    if "nce" in args.objectives and args.objective_weight > 0.0 and args.info_nce_negative_tokens < 1:
+    if nce_enabled and args.objective_weight > 0.0 and args.info_nce_negative_tokens < 1:
         parser.error("--info-nce-negative-tokens must be >= 1 when NCE is enabled.")
     if "lejepa" in args.objectives and args.objective_weight > 0.0 and args.lejepa_num_slices <= 0:
         parser.error("--lejepa-num-slices must be > 0 when LeJEPA is enabled.")
@@ -337,7 +338,7 @@ def train_one_epoch(
         loss = ce_loss
         nce_loss = features.new_zeros(())
 
-        if objective == "nce" and objective_weight > 0.0:
+        if objective.startswith("nce") and objective_weight > 0.0:
             nce_loss = info_nce_loss(
                 output["feat"],
                 output["attention"],
@@ -365,7 +366,7 @@ def train_one_epoch(
         "loss": total_loss / total,
         "ce_loss": total_ce_loss / total,
         "nce_loss": total_nce_loss / total,
-        "nce_active_fraction": nce_active_batches / num_batches if objective == "nce" else 0.0,
+        "nce_active_fraction": nce_active_batches / num_batches if objective.startswith("nce") else 0.0,
         "acc": total_correct / total,
     }
 
@@ -457,13 +458,26 @@ def run_experiment(
     test_dataset = FeatureDataset(cache, "test", device=device)
 
     train_labels = [int(train_dataset.labels[index].item()) for index in train_dataset.indices]
-    batch_sampler = StratifiedBatchSampler(train_labels, args.batch_size, args.seed)
-    train_loader = DataLoader(
-        train_dataset,
-        batch_sampler=batch_sampler,
-        num_workers=args.num_workers,
-        collate_fn=_collate_features,
-    )
+    if objective == "nce_balanced":
+        train_sampler = BalancedBatchSampler(train_labels, args.batch_size, args.seed)
+        train_loader = DataLoader(
+            train_dataset,
+            batch_sampler=train_sampler,
+            num_workers=args.num_workers,
+            collate_fn=_collate_features,
+        )
+        sampling_scheme = "balanced_50_50_with_epoch_resampling"
+    else:
+        generator = torch.Generator().manual_seed(args.seed)
+        train_loader = DataLoader(
+            train_dataset,
+            batch_size=args.batch_size,
+            shuffle=True,
+            generator=generator,
+            num_workers=args.num_workers,
+            collate_fn=_collate_features,
+        )
+        sampling_scheme = "seeded_random_without_replacement"
     val_loader = DataLoader(val_dataset, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers, collate_fn=_collate_features)
     test_loader = DataLoader(test_dataset, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers, collate_fn=_collate_features)
 
@@ -552,6 +566,8 @@ def run_experiment(
         "info_nce_negative_tokens": args.info_nce_negative_tokens,
         "batch_size": args.batch_size,
         "effective_batch_size": args.batch_size,
+        "train_sampling": sampling_scheme,
+        "balanced_class_draws_per_epoch": len(train_loader) * (args.batch_size // 2) if objective == "nce_balanced" else None,
         "lejepa_num_slices": args.lejepa_num_slices,
         "lejepa_n_points": args.lejepa_n_points,
         "split_source": cache["split_source"],

@@ -19,8 +19,8 @@ IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".tif", ".tiff"}
 DEFAULT_SPLIT_SEED = 1234
 
 
-class StratifiedBatchSampler(Sampler[list[int]]):
-    """Deterministic, no-replacement binary batches containing both classes."""
+class BalancedBatchSampler(Sampler[list[int]]):
+    """Seeded binary batches with an exact 50/50 class ratio."""
 
     def __init__(self, labels: Sequence[int], batch_size: int, seed: int) -> None:
         self.labels = [int(label) for label in labels]
@@ -28,22 +28,16 @@ class StratifiedBatchSampler(Sampler[list[int]]):
         self.seed = int(seed)
         self.epoch = 0
         if self.batch_size < 2:
-            raise ValueError("StratifiedBatchSampler requires batch_size >= 2.")
+            raise ValueError("BalancedBatchSampler requires batch_size >= 2.")
+        if self.batch_size % 2:
+            raise ValueError("BalancedBatchSampler requires an even batch_size.")
         if not self.labels:
-            raise ValueError("StratifiedBatchSampler requires at least one sample.")
+            raise ValueError("BalancedBatchSampler requires at least one sample.")
 
         self._num_batches = math.ceil(len(self.labels) / self.batch_size)
-        final_size = len(self.labels) - (self._num_batches - 1) * self.batch_size
-        if final_size < 2:
-            raise ValueError("The final no-replacement batch would contain fewer than two samples.")
         counts = {label: self.labels.count(label) for label in set(self.labels)}
         if set(counts) != {0, 1}:
-            raise ValueError("StratifiedBatchSampler requires binary labels 0 and 1.")
-        if min(counts.values()) < self._num_batches:
-            raise ValueError(
-                "The minority class has too few samples to place both classes in every "
-                "no-replacement batch."
-            )
+            raise ValueError("BalancedBatchSampler requires binary labels 0 and 1.")
 
     def __len__(self) -> int:
         return self._num_batches
@@ -60,21 +54,25 @@ class StratifiedBatchSampler(Sampler[list[int]]):
             label: [index for index, value in enumerate(self.labels) if value == label]
             for label in (0, 1)
         }
-        for indices in by_class.values():
-            rng.shuffle(indices)
+        per_class = self.batch_size // 2
+        draws_per_class = self._num_batches * per_class
 
-        batches = [[by_class[0].pop(), by_class[1].pop()] for _ in range(self._num_batches)]
-        remaining = by_class[0] + by_class[1]
-        rng.shuffle(remaining)
-        desired_sizes = [self.batch_size] * (self._num_batches - 1)
-        desired_sizes.append(len(self.labels) - self.batch_size * (self._num_batches - 1))
-        for batch, desired_size in zip(batches, desired_sizes, strict=True):
-            capacity = desired_size - len(batch)
-            batch.extend(remaining[:capacity])
-            del remaining[:capacity]
+        def draw(indices: list[int]) -> list[int]:
+            draws: list[int] = []
+            while len(draws) < draws_per_class:
+                cycle = indices.copy()
+                rng.shuffle(cycle)
+                draws.extend(cycle[: draws_per_class - len(draws)])
+            return draws
+
+        streams = {label: draw(indices) for label, indices in by_class.items()}
+        batches = []
+        for batch_index in range(self._num_batches):
+            start = batch_index * per_class
+            end = start + per_class
+            batch = streams[0][start:end] + streams[1][start:end]
             rng.shuffle(batch)
-        if remaining:
-            raise RuntimeError("Failed to assign every sample to a stratified batch.")
+            batches.append(batch)
         rng.shuffle(batches)
         yield from batches
 

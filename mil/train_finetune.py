@@ -13,7 +13,7 @@ from torch.utils.data import DataLoader
 from .data import (
     DEFAULT_SPLIT_SEED,
     AugmentationConfig,
-    StratifiedBatchSampler,
+    BalancedBatchSampler,
     TileMILDataset,
     build_mask_by_image,
     build_records,
@@ -93,9 +93,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--objective",
         nargs="+",
-        choices=["none", "nce", "nec", "lejepa"],
+        choices=["none", "nce", "nec", "nce_balanced", "lejepa"],
         default=["none"],
-        help="Auxiliary training objectives to sweep: none, nce/nec, and/or lejepa.",
+        help="Sweep none, seeded-shuffle NCE, balanced-batch NCE, and/or LeJEPA.",
     )
     parser.add_argument("--objective-weight", type=float, default=0.1, help="Weight for the selected auxiliary objective.")
     parser.add_argument(
@@ -132,11 +132,12 @@ def parse_args() -> argparse.Namespace:
         parser.error("--objective-weight must be >= 0.")
     if args.grad_accum_steps < 1:
         parser.error("--grad-accum-steps must be >= 1.")
-    if "nce" in args.objectives and args.objective_weight > 0.0 and args.info_nce_temp <= 0.0:
+    nce_enabled = any(objective.startswith("nce") for objective in args.objectives)
+    if nce_enabled and args.objective_weight > 0.0 and args.info_nce_temp <= 0.0:
         parser.error("--info-nce-temp must be > 0 when NCE is enabled.")
-    if "nce" in args.objectives and args.objective_weight > 0.0 and not 0.0 < args.info_nce_top_k_percent <= 1.0:
+    if nce_enabled and args.objective_weight > 0.0 and not 0.0 < args.info_nce_top_k_percent <= 1.0:
         parser.error("--info-nce-top-k-percent must be in (0, 1] when NCE is enabled.")
-    if "nce" in args.objectives and args.objective_weight > 0.0 and args.info_nce_negative_tokens < 1:
+    if nce_enabled and args.objective_weight > 0.0 and args.info_nce_negative_tokens < 1:
         parser.error("--info-nce-negative-tokens must be >= 1 when NCE is enabled.")
     if "lejepa" in args.objectives and args.objective_weight > 0.0 and args.lejepa_num_slices <= 0:
         parser.error("--lejepa-num-slices must be > 0 when LeJEPA is enabled.")
@@ -212,14 +213,12 @@ def build_loaders(
         )
         for split in ("train", "val", "test")
     }
-    batch_sampler = StratifiedBatchSampler(
-        [record.label for record in datasets["train"].records],
-        batch_size,
-        args.seed,
-    )
+    generator = torch.Generator().manual_seed(args.seed)
     train_loader = DataLoader(
         datasets["train"],
-        batch_sampler=batch_sampler,
+        batch_size=batch_size,
+        shuffle=True,
+        generator=generator,
         num_workers=args.num_workers,
         collate_fn=_collate_images,
     )
@@ -325,7 +324,7 @@ def train_one_epoch(
         ce_loss = criterion(output["logits"], labels)
         loss = ce_loss
         nce_loss = images.new_zeros(())
-        if objective == "nce" and objective_weight > 0.0:
+        if objective.startswith("nce") and objective_weight > 0.0:
             nce_loss = info_nce_loss(
                 output["feat"],
                 output["attention"],
@@ -356,7 +355,7 @@ def train_one_epoch(
         "loss": total_loss / total,
         "ce_loss": total_ce_loss / total,
         "nce_loss": total_nce_loss / total,
-        "nce_active_fraction": nce_active_batches / num_batches if objective == "nce" else 0.0,
+        "nce_active_fraction": nce_active_batches / num_batches if objective.startswith("nce") else 0.0,
         "acc": total_correct / total,
     }
 
@@ -493,11 +492,24 @@ def run_experiment(
             print(f"skip completed {run_dir.name}", flush=True)
             return completed
 
-    train_loader, val_loader, test_loader = loaders
-    if isinstance(train_loader.batch_sampler, StratifiedBatchSampler):
-        # Every head/objective/rank combination receives the same deterministic
-        # sample order for a given experiment seed.
-        train_loader.batch_sampler.reset(args.seed)
+    base_train_loader, val_loader, test_loader = loaders
+    if objective == "nce_balanced":
+        labels = [record.label for record in base_train_loader.dataset.records]
+        balanced_sampler = BalancedBatchSampler(labels, metadata["batch_size"], args.seed)
+        train_loader = DataLoader(
+            base_train_loader.dataset,
+            batch_sampler=balanced_sampler,
+            num_workers=args.num_workers,
+            collate_fn=_collate_images,
+        )
+        sampling_scheme = "balanced_50_50_with_epoch_resampling"
+    else:
+        train_loader = base_train_loader
+        if train_loader.generator is not None:
+            # Every head/objective/rank combination receives the same deterministic
+            # sample order for a given experiment seed.
+            train_loader.generator.manual_seed(args.seed)
+        sampling_scheme = "seeded_random_without_replacement"
     model, model_meta = configure_model(encoder_name, model_name, tuning, device)
     optimizer = optimizer_for(model, tuning, args)
 
@@ -592,6 +604,8 @@ def run_experiment(
         "info_nce_temp": args.info_nce_temp,
         "info_nce_top_k_percent": args.info_nce_top_k_percent,
         "info_nce_negative_tokens": args.info_nce_negative_tokens,
+        "train_sampling": sampling_scheme,
+        "balanced_class_draws_per_epoch": len(train_loader) * (metadata["batch_size"] // 2) if objective == "nce_balanced" else None,
         "lejepa_num_slices": args.lejepa_num_slices,
         "lejepa_n_points": args.lejepa_n_points,
         "head_lr": args.head_lr,
@@ -645,7 +659,7 @@ def main() -> None:
         f"color_jitter_strength={args.augment_color_jitter_strength}",
         flush=True,
     )
-    if "nce" in args.objectives:
+    if any(objective.startswith("nce") for objective in args.objectives):
         small_batch_encoders = [
             encoder_name
             for encoder_name in args.encoders

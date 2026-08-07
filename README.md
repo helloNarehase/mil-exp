@@ -51,13 +51,14 @@ of those seeds: train/validation/test use one stratified split generated with
 seeds with `SEEDS`, for example `SEEDS="42" ./run_exp.sh`.
 
 All regimes use the same actual and effective training batch size: `8` and `8`
-(`TRAIN_BATCH_SIZE=8`, no gradient accumulation). Weak-MIL train batches use a
-deterministic no-replacement stratified sampler: every training sample appears
-exactly once per epoch and every batch contains both negative and positive bags.
-Consequently NCE is active in every training batch. NCE also samples exactly 128
-negative patch tokens per batch for every backbone, independent of its native
-input resolution and token-grid size. These values and the per-epoch CE loss,
-NCE loss, and NCE activation fraction are stored in the run metrics.
+(`TRAIN_BATCH_SIZE=8`, no gradient accumulation). NCE is evaluated in two variants:
+`nce` uses the same seed-dependent random, no-replacement epoch shuffle as the
+other objectives, while `nce_balanced` uses exactly 4 negative and 4 positive bags
+per mini-batch. The balanced variant preserves 16 updates per epoch and therefore
+draws 64 examples per class; it resamples the minority class between batches and
+epochs. Both variants sample exactly 128 negative patch tokens per active batch for
+every backbone. The sampling scheme, class draws, CE/NCE losses, and NCE activation
+fraction are stored in each run's metrics.
 
 `run_exp.sh` queries `nvidia-smi` and dynamically dispatches jobs to every visible
 GPU. Frozen feature/cache jobs finish first; then LoRA and upper-bound jobs share
@@ -67,7 +68,7 @@ with lower-memory jobs. Faster GPUs receive the next compatible job whenever the
 finish. If a 3090 job reports CUDA OOM, it is retried once on a larger-memory GPU.
 Per-job logs are written under `logs/parallel/`.
 
-The default plan contains 420 completed model runs: 126 Frozen Cached, 252 LoRA,
+The default plan contains 546 completed model runs: 168 Frozen Cached, 336 LoRA,
 and 42 Upperbound. The scheduler groups these into 7 backbone-level frozen jobs
 followed by 42 dynamically assigned backbone/seed LoRA and Upperbound jobs.
 

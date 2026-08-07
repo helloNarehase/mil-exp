@@ -13,7 +13,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--model", default="abmil", choices=["abmil", "transmil"])
-    parser.add_argument("--objective", default="none", choices=["none", "nce", "lejepa"])
+    parser.add_argument("--objective", default="none", choices=["none", "nce", "nce_balanced", "lejepa"])
     parser.add_argument("--output", type=Path)
     return parser.parse_args()
 
