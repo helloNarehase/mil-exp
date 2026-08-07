@@ -50,6 +50,15 @@ of those seeds: train/validation/test use one stratified split generated with
 `SPLIT_SEED=1234`, and validation/test loaders never shuffle. Override experiment
 seeds with `SEEDS`, for example `SEEDS="42" ./run_exp.sh`.
 
+All regimes use the same actual and effective training batch size: `8` and `8`
+(`TRAIN_BATCH_SIZE=8`, no gradient accumulation). Weak-MIL train batches use a
+deterministic no-replacement stratified sampler: every training sample appears
+exactly once per epoch and every batch contains both negative and positive bags.
+Consequently NCE is active in every training batch. NCE also samples exactly 128
+negative patch tokens per batch for every backbone, independent of its native
+input resolution and token-grid size. These values and the per-epoch CE loss,
+NCE loss, and NCE activation fraction are stored in the run metrics.
+
 `run_exp.sh` queries `nvidia-smi` and dynamically dispatches jobs to every visible
 GPU. Frozen feature/cache jobs finish first; then LoRA and upper-bound jobs share
 the GPU pool. High-memory TIPSv2/PE-Lang LoRA jobs and the PE-Lang feature cache
@@ -93,6 +102,9 @@ Every setting can be overridden as an environment variable without editing the r
 ```bash
 BACKBONES="tipsv2 dinov3" MIL_HEADS="abmil" LORA_SEEDS="12 22 32 42 52" ./scripts/run_lora.sh
 ```
+
+Changing `FINETUNE_BATCH_SIZE` or `FINETUNE_GRAD_ACCUM_STEPS` breaks the default
+matched-batch protocol and should be reported as a separate experiment.
 
 ## Analyze
 

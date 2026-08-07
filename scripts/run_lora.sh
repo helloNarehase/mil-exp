@@ -19,6 +19,7 @@ for seed in ${LORA_SEEDS}; do
     --objective-weight "$OBJECTIVE_WEIGHT" \
     --info-nce-temp "$INFO_NCE_TEMP" \
     --info-nce-top-k-percent "$INFO_NCE_TOP_K_PERCENT" \
+    --info-nce-negative-tokens "$INFO_NCE_NEGATIVE_TOKENS" \
     --lejepa-num-slices "$LEJEPA_NUM_SLICES" \
     --save-checkpoints \
     --skip-completed \

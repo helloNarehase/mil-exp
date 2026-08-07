@@ -13,6 +13,7 @@ for seed in ${SEEDS}; do
     --encoders "${BACKBONE_ARGS[@]}" \
     --heads "${DENSE_HEAD_ARGS[@]}" \
     --epochs "$EPOCHS" \
+    --batch-size "$TRAIN_BATCH_SIZE" \
     --scheduler "$SCHEDULER" \
     --split-seed "$SPLIT_SEED" \
     --seed "$seed"

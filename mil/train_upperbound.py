@@ -289,6 +289,8 @@ def run_experiment(
         "seed": args.seed,
         "split_seed": args.split_seed,
         "epochs": args.epochs,
+        "batch_size": args.batch_size,
+        "effective_batch_size": args.batch_size,
         "optimizer": "AdamW",
         "scheduler": args.scheduler,
         "lr": args.lr,

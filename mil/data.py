@@ -5,18 +5,78 @@ import math
 import random
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Sequence
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 from PIL import Image, ImageDraw
-from torch.utils.data import Dataset
+from torch.utils.data import Dataset, Sampler
 from torchvision.transforms import v2
 
 
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".tif", ".tiff"}
 DEFAULT_SPLIT_SEED = 1234
+
+
+class StratifiedBatchSampler(Sampler[list[int]]):
+    """Deterministic, no-replacement binary batches containing both classes."""
+
+    def __init__(self, labels: Sequence[int], batch_size: int, seed: int) -> None:
+        self.labels = [int(label) for label in labels]
+        self.batch_size = int(batch_size)
+        self.seed = int(seed)
+        self.epoch = 0
+        if self.batch_size < 2:
+            raise ValueError("StratifiedBatchSampler requires batch_size >= 2.")
+        if not self.labels:
+            raise ValueError("StratifiedBatchSampler requires at least one sample.")
+
+        self._num_batches = math.ceil(len(self.labels) / self.batch_size)
+        final_size = len(self.labels) - (self._num_batches - 1) * self.batch_size
+        if final_size < 2:
+            raise ValueError("The final no-replacement batch would contain fewer than two samples.")
+        counts = {label: self.labels.count(label) for label in set(self.labels)}
+        if set(counts) != {0, 1}:
+            raise ValueError("StratifiedBatchSampler requires binary labels 0 and 1.")
+        if min(counts.values()) < self._num_batches:
+            raise ValueError(
+                "The minority class has too few samples to place both classes in every "
+                "no-replacement batch."
+            )
+
+    def __len__(self) -> int:
+        return self._num_batches
+
+    def reset(self, seed: int | None = None) -> None:
+        if seed is not None:
+            self.seed = int(seed)
+        self.epoch = 0
+
+    def __iter__(self):
+        rng = random.Random(self.seed + self.epoch)
+        self.epoch += 1
+        by_class = {
+            label: [index for index, value in enumerate(self.labels) if value == label]
+            for label in (0, 1)
+        }
+        for indices in by_class.values():
+            rng.shuffle(indices)
+
+        batches = [[by_class[0].pop(), by_class[1].pop()] for _ in range(self._num_batches)]
+        remaining = by_class[0] + by_class[1]
+        rng.shuffle(remaining)
+        desired_sizes = [self.batch_size] * (self._num_batches - 1)
+        desired_sizes.append(len(self.labels) - self.batch_size * (self._num_batches - 1))
+        for batch, desired_size in zip(batches, desired_sizes, strict=True):
+            capacity = desired_size - len(batch)
+            batch.extend(remaining[:capacity])
+            del remaining[:capacity]
+            rng.shuffle(batch)
+        if remaining:
+            raise RuntimeError("Failed to assign every sample to a stratified batch.")
+        rng.shuffle(batches)
+        yield from batches
 
 
 @dataclass(frozen=True)

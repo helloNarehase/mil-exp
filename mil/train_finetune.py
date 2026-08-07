@@ -10,7 +10,14 @@ import torch
 from torch import nn
 from torch.utils.data import DataLoader
 
-from .data import DEFAULT_SPLIT_SEED, AugmentationConfig, TileMILDataset, build_mask_by_image, build_records
+from .data import (
+    DEFAULT_SPLIT_SEED,
+    AugmentationConfig,
+    StratifiedBatchSampler,
+    TileMILDataset,
+    build_mask_by_image,
+    build_records,
+)
 from .encoders import available_encoders, build_encoder, requested_encoder_specs
 from .lora import inject_lora, mark_lora_trainable, trainable_parameter_count
 from .metrics import best_threshold, threshold_iou
@@ -101,6 +108,7 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--info-nce-temp", "--info-nec-temp", dest="info_nce_temp", type=float, default=0.07)
     parser.add_argument("--info-nce-top-k-percent", "--info-nec-top-k-percent", dest="info_nce_top_k_percent", type=float, default=0.1)
+    parser.add_argument("--info-nce-negative-tokens", type=int, default=128)
     parser.add_argument("--lejepa-num-slices", type=int, default=128, help="Number of random slices for LeJEPA/SIGReg.")
     parser.add_argument("--lejepa-t-max", type=float, default=3.0, help="Maximum integration point for LeJEPA/SIGReg.")
     parser.add_argument("--lejepa-n-points", type=int, default=17, help="Odd number of integration points for LeJEPA/SIGReg.")
@@ -128,6 +136,8 @@ def parse_args() -> argparse.Namespace:
         parser.error("--info-nce-temp must be > 0 when NCE is enabled.")
     if "nce" in args.objectives and args.objective_weight > 0.0 and not 0.0 < args.info_nce_top_k_percent <= 1.0:
         parser.error("--info-nce-top-k-percent must be in (0, 1] when NCE is enabled.")
+    if "nce" in args.objectives and args.objective_weight > 0.0 and args.info_nce_negative_tokens < 1:
+        parser.error("--info-nce-negative-tokens must be >= 1 when NCE is enabled.")
     if "lejepa" in args.objectives and args.objective_weight > 0.0 and args.lejepa_num_slices <= 0:
         parser.error("--lejepa-num-slices must be > 0 when LeJEPA is enabled.")
     if "lejepa" in args.objectives and args.objective_weight > 0.0 and args.lejepa_t_max <= 0.0:
@@ -202,13 +212,14 @@ def build_loaders(
         )
         for split in ("train", "val", "test")
     }
-    generator = torch.Generator()
-    generator.manual_seed(args.seed)
+    batch_sampler = StratifiedBatchSampler(
+        [record.label for record in datasets["train"].records],
+        batch_size,
+        args.seed,
+    )
     train_loader = DataLoader(
         datasets["train"],
-        batch_size=batch_size,
-        shuffle=True,
-        generator=generator,
+        batch_sampler=batch_sampler,
         num_workers=args.num_workers,
         collate_fn=_collate_images,
     )
@@ -294,6 +305,7 @@ def train_one_epoch(
     objective_weight: float = 0.0,
     info_nce_temp: float = 0.07,
     info_nce_top_k_percent: float = 0.1,
+    info_nce_negative_tokens: int = 128,
     lejepa_loss_fn: nn.Module | None = None,
     grad_accum_steps: int = 1,
 ) -> dict[str, float]:
@@ -301,13 +313,18 @@ def train_one_epoch(
     total_loss = 0.0
     total_correct = 0
     total = 0
+    total_ce_loss = 0.0
+    total_nce_loss = 0.0
+    nce_active_batches = 0
     optimizer.zero_grad(set_to_none=True)
     num_batches = len(loader)
     for batch_index, batch in enumerate(loader, start=1):
         images = batch["image"].to(device)
         labels = batch["label"].to(device)
         output = model(images)
-        loss = criterion(output["logits"], labels)
+        ce_loss = criterion(output["logits"], labels)
+        loss = ce_loss
+        nce_loss = images.new_zeros(())
         if objective == "nce" and objective_weight > 0.0:
             nce_loss = info_nce_loss(
                 output["feat"],
@@ -315,7 +332,9 @@ def train_one_epoch(
                 labels,
                 temperature=info_nce_temp,
                 top_k_percent=info_nce_top_k_percent,
+                negative_tokens=info_nce_negative_tokens,
             )
+            nce_active_batches += int((labels == 0).any() and (labels == 1).any())
             loss = loss + objective_weight * nce_loss
         elif objective == "lejepa" and objective_weight > 0.0:
             if lejepa_loss_fn is None:
@@ -329,9 +348,17 @@ def train_one_epoch(
             optimizer.step()
             optimizer.zero_grad(set_to_none=True)
         total_loss += float(loss.detach().cpu()) * labels.numel()
+        total_ce_loss += float(ce_loss.detach().cpu()) * labels.numel()
+        total_nce_loss += float(nce_loss.detach().cpu()) * labels.numel()
         total_correct += int((output["logits"].argmax(dim=1) == labels).sum().detach().cpu())
         total += labels.numel()
-    return {"loss": total_loss / total, "acc": total_correct / total}
+    return {
+        "loss": total_loss / total,
+        "ce_loss": total_ce_loss / total,
+        "nce_loss": total_nce_loss / total,
+        "nce_active_fraction": nce_active_batches / num_batches if objective == "nce" else 0.0,
+        "acc": total_correct / total,
+    }
 
 
 @torch.inference_mode()
@@ -467,10 +494,10 @@ def run_experiment(
             return completed
 
     train_loader, val_loader, test_loader = loaders
-    if train_loader.generator is not None:
+    if isinstance(train_loader.batch_sampler, StratifiedBatchSampler):
         # Every head/objective/rank combination receives the same deterministic
         # sample order for a given experiment seed.
-        train_loader.generator.manual_seed(args.seed)
+        train_loader.batch_sampler.reset(args.seed)
     model, model_meta = configure_model(encoder_name, model_name, tuning, device)
     optimizer = optimizer_for(model, tuning, args)
 
@@ -499,6 +526,7 @@ def run_experiment(
             objective_weight=objective_weight,
             info_nce_temp=args.info_nce_temp,
             info_nce_top_k_percent=args.info_nce_top_k_percent,
+            info_nce_negative_tokens=args.info_nce_negative_tokens,
             lejepa_loss_fn=lejepa_loss_fn,
             grad_accum_steps=args.grad_accum_steps,
         )
@@ -512,6 +540,9 @@ def run_experiment(
             "lr": current_lr,
             "train_loss": train_metrics["loss"],
             "train_acc": train_metrics["acc"],
+            "train_ce_loss": train_metrics["ce_loss"],
+            "train_nce_loss": train_metrics["nce_loss"],
+            "train_nce_active_fraction": train_metrics["nce_active_fraction"],
             **{f"val_{key}": value for key, value in val_metrics.items()},
         }
         history.append(row)
@@ -560,6 +591,7 @@ def run_experiment(
         "objective_weight": objective_weight,
         "info_nce_temp": args.info_nce_temp,
         "info_nce_top_k_percent": args.info_nce_top_k_percent,
+        "info_nce_negative_tokens": args.info_nce_negative_tokens,
         "lejepa_num_slices": args.lejepa_num_slices,
         "lejepa_n_points": args.lejepa_n_points,
         "head_lr": args.head_lr,

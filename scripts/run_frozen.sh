@@ -11,11 +11,13 @@ for seed in ${SEEDS}; do
     --encoders "${BACKBONE_ARGS[@]}" \
     --models "${MIL_HEAD_ARGS[@]}" \
     --epochs "$EPOCHS" \
+    --batch-size "$TRAIN_BATCH_SIZE" \
     --scheduler "$SCHEDULER" \
     --objective "${OBJECTIVE_ARGS[@]}" \
     --objective-weight "$OBJECTIVE_WEIGHT" \
     --info-nce-temp "$INFO_NCE_TEMP" \
     --info-nce-top-k-percent "$INFO_NCE_TOP_K_PERCENT" \
+    --info-nce-negative-tokens "$INFO_NCE_NEGATIVE_TOKENS" \
     --lejepa-num-slices "$LEJEPA_NUM_SLICES" \
     --split-seed "$SPLIT_SEED" \
     --seed "$seed"
