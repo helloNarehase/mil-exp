@@ -21,6 +21,12 @@ LORA_PATTERN = re.compile(
     r"^(?P<backbone>.+)_(?P<head>abmil|transmil)_lora(?P<rank>4|8)_(?P<objective>none|nce|lejepa)_seed(?P<seed>\d+)$"
 )
 
+RESULT_ROOTS = (
+    ("fz", Path("outputs") / "runs"),
+    ("finetune", Path("outputs_finetune") / "runs"),
+    ("upperbound", Path("outputs_upperbound") / "runs"),
+)
+
 
 def validation_selected_iou(metrics: dict[str, Any]) -> tuple[float, float]:
     threshold = float(metrics["best_val"]["best_pix_threshold"])
@@ -30,6 +36,57 @@ def validation_selected_iou(metrics: dict[str, Any]) -> tuple[float, float]:
 
 def _load_metrics(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _packaged_regime(source_group: str, metrics: dict[str, Any]) -> str:
+    if source_group != "finetune":
+        return source_group
+    tuning = str(metrics.get("tuning", "finetune"))
+    return "online-frozen" if tuning == "frozen" else tuning
+
+
+def load_raw_results(root: Path) -> list[dict[str, Any]]:
+    """Load every completed run without discarding history or detailed metrics."""
+    results: list[dict[str, Any]] = []
+    for source_group, relative_root in RESULT_ROOTS:
+        for path in sorted((root / relative_root).glob("*/metrics.json")):
+            metrics = _load_metrics(path)
+            results.append(
+                {
+                    "regime": _packaged_regime(source_group, metrics),
+                    "source": str(path.relative_to(root)),
+                    "metrics": metrics,
+                }
+            )
+    return results
+
+
+def build_results_package(root: Path, analysis: dict[str, Any]) -> dict[str, Any]:
+    runs = load_raw_results(root)
+    experiment_seeds = sorted(
+        {int(run["metrics"]["seed"]) for run in runs if "seed" in run["metrics"]}
+    )
+    split_seeds = sorted(
+        {int(run["metrics"]["split_seed"]) for run in runs if "split_seed" in run["metrics"]}
+    )
+    regime_counts: dict[str, int] = defaultdict(int)
+    for run in runs:
+        regime_counts[str(run["regime"])] += 1
+    return {
+        "schema_version": 1,
+        "protocol": {
+            "experiment_seeds": experiment_seeds,
+            "split_seeds": split_seeds,
+            "split_is_fixed": len(split_seeds) == 1,
+            "primary_endpoint": "positive-sample test pixel IoU at validation-selected threshold",
+        },
+        "coverage": {
+            "run_count": len(runs),
+            "regime_counts": dict(sorted(regime_counts.items())),
+        },
+        "runs": runs,
+        "analysis": analysis,
+    }
 
 
 def load_runs(root: Path) -> list[dict[str, Any]]:
@@ -276,6 +333,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Analyze frozen, LoRA, and dense-mask upper-bound MIL experiments.")
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--output-dir", type=Path, default=Path(__file__).resolve().parent / "outputs")
+    parser.add_argument(
+        "--package-output",
+        type=Path,
+        default=None,
+        help="Single JSON result package path (default: <root>/experiment_results.json).",
+    )
     args = parser.parse_args()
     root = args.root.resolve()
     output_dir = args.output_dir.resolve()
@@ -288,6 +351,13 @@ def main() -> None:
     (output_dir / "analysis_summary.json").write_text(
         json.dumps(compact, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
+    package_output = (args.package_output or (root / "experiment_results.json")).resolve()
+    package_output.parent.mkdir(parents=True, exist_ok=True)
+    package_output.write_text(
+        json.dumps(build_results_package(root, analysis), indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    print(f"wrote result package: {package_output}")
     print(json.dumps(compact, indent=2, ensure_ascii=False))
 
 

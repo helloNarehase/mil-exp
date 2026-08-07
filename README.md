@@ -11,6 +11,7 @@ Standalone code for weakly supervised MIL localization experiments, LoRA adaptat
 - `scripts/run_upperbound.sh`: dense-mask patchseg/DPT reference grid.
 - `scripts/setup_models.sh`: official EUPE/TIPSv2 repositories and required weights.
 - `analysis/analyze_regimes.py`: matched regime/backbone/head analysis.
+- `experiment_results.json`: single generated package containing every completed run and analysis.
 - `EXPERIMENT_MATRIX.md`: valid comparison blocks and metric definition.
 
 The extracted experiment dataset is versioned under `data/extracted/`. Generated checkpoints, pretrained weights, and reports remain excluded from git.
@@ -76,7 +77,10 @@ After the expected output directories exist:
 ./scripts/analyze_regimes.sh
 ```
 
-The analysis uses positive-sample test pixel IoU at the validation-selected threshold and writes reviewable CSV/JSON summaries to `analysis/outputs/`.
+The analysis uses positive-sample test pixel IoU at the validation-selected threshold.
+It writes reviewable CSV summaries to `analysis/outputs/` and packages every run's
+complete metrics/history plus the cross-regime analysis into the single top-level
+`experiment_results.json` file. Checkpoints and feature tensors are not embedded.
 
 ## Test
 
