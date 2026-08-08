@@ -50,6 +50,11 @@ of those seeds: train/validation/test use one stratified split generated with
 `SPLIT_SEED=1234`, and validation/test loaders never shuffle. Override experiment
 seeds with `SEEDS`, for example `SEEDS="42" ./run_exp.sh`.
 
+Compatible completed runs are reused by default (`SKIP_COMPLETED=1`). Set
+`SKIP_COMPLETED=0` to force every enabled run to retrain. Compatibility includes
+the seed, fixed split, epoch count, batch size, scheduler, and implementation
+version; old InfoNCE and pre-fix DPT results are therefore retrained automatically.
+
 All regimes use the same actual and effective training batch size: `8` and `8`
 (`TRAIN_BATCH_SIZE=8`, no gradient accumulation). NCE is evaluated in two variants:
 `nce` uses the same seed-dependent random, no-replacement epoch shuffle as the

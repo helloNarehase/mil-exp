@@ -22,3 +22,8 @@ read -r -a BACKBONE_ARGS <<< "${BACKBONES}"
 read -r -a MIL_HEAD_ARGS <<< "${MIL_HEADS}"
 read -r -a DENSE_HEAD_ARGS <<< "${DENSE_HEADS}"
 read -r -a OBJECTIVE_ARGS <<< "${OBJECTIVES}"
+
+SKIP_COMPLETED_ARGS=()
+if [[ "${SKIP_COMPLETED,,}" =~ ^(1|true|yes|on)$ ]]; then
+  SKIP_COMPLETED_ARGS+=(--skip-completed)
+fi

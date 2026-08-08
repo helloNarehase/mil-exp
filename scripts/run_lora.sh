@@ -23,7 +23,7 @@ for seed in ${LORA_SEEDS}; do
     --info-nce-projection-dim "$INFO_NCE_PROJECTION_DIM" \
     --lejepa-num-slices "$LEJEPA_NUM_SLICES" \
     --save-checkpoints \
-    --skip-completed \
+    "${SKIP_COMPLETED_ARGS[@]}" \
     --split-seed "$SPLIT_SEED" \
     --seed "$seed"
 done

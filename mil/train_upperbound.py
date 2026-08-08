@@ -49,6 +49,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--force-cache", action="store_true")
     parser.add_argument("--cache-only", action="store_true", help="Prepare DPT intermediate caches and exit.")
+    parser.add_argument("--skip-completed", action="store_true", help="Reuse compatible completed runs.")
     parser.add_argument("--scheduler", type=str, default="cosine", choices=["none", "cosine", "step"])
     parser.add_argument(
         "--thresholds",
@@ -218,6 +219,42 @@ def evaluate(
     return metrics
 
 
+def load_completed_upperbound_result(
+    run_dir: Path,
+    head_name: str,
+    cache: dict[str, Any],
+    args: argparse.Namespace,
+) -> dict[str, Any] | None:
+    metrics_path = run_dir / "metrics.json"
+    checkpoint_path = run_dir / "best_seg_head.pt"
+    if not metrics_path.exists() or not checkpoint_path.exists():
+        return None
+    try:
+        result = json.loads(metrics_path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return None
+    expected = {
+        "seed": args.seed,
+        "split_seed": args.split_seed,
+        "epochs": args.epochs,
+        "batch_size": args.batch_size,
+        "scheduler": args.scheduler,
+        "head": head_name,
+    }
+    if any(result.get(key) != value for key, value in expected.items()):
+        return None
+    if head_name == "dpt":
+        dpt_expected = {
+            "dpt_implementation_version": DPT_IMPLEMENTATION_VERSION,
+            "dpt_feature_cache_version": cache.get("dpt_feature_cache_version"),
+            "dpt_intermediate_layers": cache.get("dpt_intermediate_layers"),
+            "dpt_readout_type": cache.get("dpt_readout_type"),
+        }
+        if any(result.get(key) != value for key, value in dpt_expected.items()):
+            return None
+    return result
+
+
 def run_experiment(
     encoder_name: str,
     head_name: str,
@@ -226,6 +263,13 @@ def run_experiment(
     device: torch.device,
 ) -> dict[str, Any]:
     seed_everything(args.seed)
+    run_dir = ensure_dir(args.output_dir / "runs" / f"{encoder_name}_{head_name}_seed{args.seed}")
+    if args.skip_completed:
+        completed = load_completed_upperbound_result(run_dir, head_name, cache, args)
+        if completed is not None:
+            print(f"skip completed {run_dir.name}", flush=True)
+            return completed
+
     train_dataset = FeatureDataset(cache, "train", device=device)
     val_dataset = FeatureDataset(cache, "val", device=device)
     test_dataset = FeatureDataset(cache, "test", device=device)
@@ -335,7 +379,6 @@ def run_experiment(
         "history": history,
     }
 
-    run_dir = ensure_dir(args.output_dir / "runs" / f"{encoder_name}_{head_name}_seed{args.seed}")
     torch.save(best_state, run_dir / "best_seg_head.pt")
     with (run_dir / "metrics.json").open("w", encoding="utf-8") as f:
         json.dump(result, f, indent=2)

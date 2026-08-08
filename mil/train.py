@@ -66,6 +66,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--label-smoothing", type=float, default=0.0)
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--force-cache", action="store_true")
+    parser.add_argument("--skip-completed", action="store_true", help="Reuse compatible completed runs.")
     parser.add_argument("--scheduler", type=str, default="cosine", choices=["none", "cosine", "step"])
     parser.add_argument(
         "--objective",
@@ -540,6 +541,34 @@ def train_one_epoch(
     }
 
 
+def load_completed_frozen_result(
+    run_dir: Path,
+    objective: str,
+    args: argparse.Namespace,
+) -> dict[str, Any] | None:
+    metrics_path = run_dir / "metrics.json"
+    checkpoint_path = run_dir / "best_head.pt"
+    if not metrics_path.exists() or not checkpoint_path.exists():
+        return None
+    try:
+        result = json.loads(metrics_path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return None
+    expected = {
+        "seed": args.seed,
+        "split_seed": args.split_seed,
+        "epochs": args.epochs,
+        "batch_size": args.batch_size,
+        "scheduler": args.scheduler,
+        "objective": objective,
+    }
+    if any(result.get(key) != value for key, value in expected.items()):
+        return None
+    if objective.startswith("nce") and result.get("info_nce_version") != INFO_NCE_VERSION:
+        return None
+    return result
+
+
 @torch.inference_mode()
 def evaluate(
     model: nn.Module,
@@ -622,6 +651,14 @@ def run_experiment(
     device: torch.device,
 ) -> dict[str, Any]:
     seed_everything(args.seed)
+    objective_suffix = "" if objective == "none" and len(args.objectives) == 1 else f"_{objective}"
+    run_dir = ensure_dir(args.output_dir / "runs" / f"{encoder_name}_{model_name}{objective_suffix}_seed{args.seed}")
+    if args.skip_completed:
+        completed = load_completed_frozen_result(run_dir, objective, args)
+        if completed is not None:
+            print(f"skip completed {run_dir.name}", flush=True)
+            return completed
+
     train_dataset = FeatureDataset(cache, "train", device=device)
     val_dataset = FeatureDataset(cache, "val", device=device)
     test_dataset = FeatureDataset(cache, "test", device=device)
@@ -757,8 +794,6 @@ def run_experiment(
         "history": history,
     }
 
-    objective_suffix = "" if objective == "none" and len(args.objectives) == 1 else f"_{objective}"
-    run_dir = ensure_dir(args.output_dir / "runs" / f"{encoder_name}_{model_name}{objective_suffix}_seed{args.seed}")
     torch.save(best_state, run_dir / "best_head.pt")
     with (run_dir / "metrics.json").open("w", encoding="utf-8") as f:
         json.dump(result, f, indent=2)

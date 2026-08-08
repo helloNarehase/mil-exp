@@ -15,6 +15,7 @@ for seed in ${SEEDS}; do
     --epochs "$EPOCHS" \
     --batch-size "$TRAIN_BATCH_SIZE" \
     --scheduler "$SCHEDULER" \
+    "${SKIP_COMPLETED_ARGS[@]}" \
     --split-seed "$SPLIT_SEED" \
     --seed "$seed"
 done

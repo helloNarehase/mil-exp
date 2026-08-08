@@ -32,6 +32,7 @@ for seed in ${SEEDS}; do
     --info-nce-negative-tokens "$INFO_NCE_NEGATIVE_TOKENS" \
     --info-nce-projection-dim "$INFO_NCE_PROJECTION_DIM" \
     --lejepa-num-slices "$LEJEPA_NUM_SLICES" \
+    "${SKIP_COMPLETED_ARGS[@]}" \
     --split-seed "$SPLIT_SEED" \
     --seed "$seed"
 done
