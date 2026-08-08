@@ -1,0 +1,297 @@
+# MIL 모델 조합과 학습 파이프라인
+
+이 문서는 현재 실험 코드에 있는 모든 조합을 하나의 구조로 정리한다. 실험의 핵심 축은 `backbone × regime × head × objective × seed`이다. 백본마다 공식 입력 크기와 patch grid는 다르지만, 데이터 split·mini-batch·effective batch·seed 정책·auxiliary loss weight는 공통으로 고정한다. Regime별 optimizer 설정 차이는 아래에 별도로 명시한다.
+
+## 1. 전체 실험 구조
+
+```mermaid
+flowchart LR
+    I["입력 이미지"] --> P["백본별 공식 resize·normalize"]
+    P --> B{"7개 pretrained backbone"}
+
+    B --> FZ["Frozen Cached"]
+    B --> L4["LoRA rank 4"]
+    B --> L8["LoRA rank 8"]
+    B --> UB["Upperbound: frozen feature"]
+
+    FZ --> T["Patch-token bag"]
+    L4 --> T
+    L8 --> T
+    T --> A["ABMIL"]
+    T --> M["TransMIL"]
+
+    A --> O{"Objective"}
+    M --> O
+    O --> CE["none: bag CE"]
+    O --> NS["nce: seeded random batch"]
+    O --> NB["nce_balanced: 4 negative + 4 positive"]
+    O --> LJ["lejepa: SIGReg regularizer"]
+
+    UB --> PS["PatchSeg"]
+    UB --> DPT["DPT-style decoder"]
+    PS --> DL["Dense-mask BCE + Dice"]
+    DPT --> DL
+
+    CE --> R["Bag class + localization map"]
+    NS --> R
+    NB --> R
+    LJ --> R
+    DL --> S["Dense segmentation map"]
+```
+
+기본 grid는 다음과 같다.
+
+- Backbone: `eupe_vitb16`, `dinov3`, `tipsv2`, `pe-core`, `pe-lang`, `clip`, `siglip`
+- Weak-MIL head: `abmil`, `transmil`
+- Weak-MIL regime: `fz`, `lora4`, `lora8`
+- Weak-MIL objective: `none`, `nce`, `nce_balanced`, `lejepa`
+- Upperbound head: `patchseg`, `dpt`
+- Training seed: `42`, `24`, `12`
+- Dataset split seed: 항상 `1234`
+- Mini-batch / effective batch: 항상 `8 / 8`
+
+기본 실험은 Frozen Cached 168개, LoRA 336개, Upperbound 42개로 총 546개 모델 run을 생성한다. `online-frozen`은 구현되어 있지만 기본적으로 꺼져 있어 위 개수에 포함되지 않는다.
+
+## 2. Backbone과 patch-token bag
+
+| Backbone | Model | Input | Patch | Token grid | Token count | Feature dim |
+|---|---|---:|---:|---:|---:|---:|
+| EUPE | `eupe_vitb16` | 256×256 | 16 | 16×16 | 256 | 768 |
+| DINOv3 | `vit_base_patch16_dinov3.lvd1689m` | 256×256 | 16 | 16×16 | 256 | 768 |
+| TIPSv2 | `tips_v2_oss_b14` | 448×448 | 14 | 32×32 | 1,024 | 768 |
+| PE-Core | `vit_pe_core_base_patch16_224.fb` | 224×224 | 16 | 14×14 | 196 | 768 |
+| PE-Lang | `vit_pe_lang_large_patch14_448.fb` | 448×448 | 14 | 32×32 | 1,024 | 1,024 |
+| CLIP | `vit_base_patch16_clip_224.openai` | 224×224 | 16 | 14×14 | 196 | 768 |
+| SigLIP | `vit_base_patch16_siglip_224.v2_webli` | 224×224 | 16 | 14×14 | 196 | 768 |
+
+이미지를 각 backbone의 공식 입력 크기로 변환한 뒤, CLS token이 아닌 patch token 집합
+
+\[
+H = \{h_1, h_2, \ldots, h_N\}, \quad h_i \in \mathbb{R}^{D}
+\]
+
+을 MIL의 bag으로 사용한다. 입력 크기와 token 수는 backbone 공식 사양이므로 강제로 통일하지 않는다. 대신 NCE의 negative token 수를 활성 batch당 128개로 고정해 token-grid 크기가 contrastive denominator를 직접 바꾸지 않게 한다.
+
+## 3. Backbone 학습 regime
+
+```mermaid
+flowchart TB
+    X["이미지"] --> E["Pretrained encoder"]
+    E --> H["Patch tokens"]
+
+    subgraph F["Frozen Cached"]
+        FC["Encoder requires_grad = false"] --> C["Feature cache .pt"]
+        C --> FH["MIL head only trainable"]
+    end
+
+    subgraph L["LoRA"]
+        LF["Original Linear weight frozen"] --> LA["Low-rank A"]
+        LA --> LB["Low-rank B"]
+        LB --> SUM["W x + alpha/r B A x"]
+        SUM --> LH["LoRA parameters + MIL head trainable"]
+    end
+
+    H --> FC
+    H --> LF
+```
+
+### Frozen Cached
+
+Encoder를 eval/frozen 상태로 두고 patch token을 한 번 추출해 cache한다. 이후의 모든 seed·head·objective 실험은 같은 feature cache를 읽고 MIL head만 학습한다. 가장 빠르고, backbone adaptation은 없다.
+
+### LoRA rank 4 / rank 8
+
+Encoder 내부의 `nn.Linear`을 재귀적으로 LoRA linear로 교체한다. 기존 weight와 bias는 고정하고 low-rank `A`, `B` 및 MIL head만 학습한다.
+
+\[
+y = Wx + \frac{\alpha}{r} B A x, \qquad \alpha=r
+\]
+
+현재 구현은 attention q/k/v만 선택하는 방식이 아니라 encoder 하위의 모든 linear layer를 대상으로 한다. 따라서 논문에서는 `LoRA on all encoder Linear modules`로 명시해야 한다.
+
+### Online Frozen
+
+Encoder를 고정한 채 매 mini-batch마다 이미지를 encoder에 통과시키는 비교용 경로다. Frozen Cached와 학습 가능 parameter는 같지만, online augmentation을 적용할 수 있고 매 epoch encoder forward가 반복된다. 현재 기본 설정은 `RUN_ONLINE_FROZEN=0`이다.
+
+## 4. ABMIL head
+
+```mermaid
+flowchart LR
+    T["Patch tokens N×D"] --> FP["Linear D→512 + ReLU"]
+    FP --> V["tanh branch: 512→128"]
+    FP --> U["sigmoid gate: 512→128"]
+    V --> G["Element-wise product"]
+    U --> G
+    G --> W["Linear 128→1"]
+    W --> SM["Softmax over patches"]
+    SM --> A["Attention a_i"]
+    A --> WS["Weighted sum of 512-d patch features"]
+    FP --> WS
+    WS --> C["Linear 512→2"]
+    C --> Y["Bag logits"]
+    A --> MAP["Localization map"]
+```
+
+ABMIL은 Ilse 등의 gated-attention 핵심 식을 patch-token bag에 적용한다.
+
+\[
+a_i = \operatorname{softmax}_i\left(w^\top
+\left[\tanh(Vh_i) \odot \sigma(Uh_i)\right]\right)
+\]
+
+\[
+z = \sum_i a_i h_i, \qquad \hat y = Cz
+\]
+
+Bag classification은 2-class cross entropy로 학습하고, attention \(a_i\)를 patch grid로 reshape한 뒤 localization map으로 사용한다. 원 구현의 핵심 attention 구조는 같지만 pretrained image patch-token 입력과 2-class CE에 맞게 적응된 구현이다.
+
+## 5. TransMIL head
+
+```mermaid
+flowchart LR
+    T["Patch tokens N×D"] --> P["Linear D→512 + ReLU"]
+    P --> PAD["정사각 grid로 token padding"]
+    PAD --> CLS["Learnable CLS token prepend"]
+    CLS --> N1["Nyström self-attention layer 1"]
+    N1 --> PE["PPEG: depth-wise 7×7 + 5×5 + 3×3"]
+    PE --> N2["Nyström self-attention layer 2"]
+    N2 --> LN["LayerNorm"]
+    LN --> BC["CLS → Linear 512→2 → bag logits"]
+    LN --> TC["Patch tokens → shared classifier positive logit"]
+    TC --> SG["Sigmoid → localization map"]
+```
+
+Bag classification 경로는 TransMIL의 `Linear projection → CLS token → Nyström attention → PPEG → Nyström attention → CLS classifier` 구조를 따른다. PPEG는 3×3, 5×5, 7×7 depth-wise convolution으로 위치 정보를 주입한다.
+
+단, 공식 TransMIL은 기본적으로 bag classification 모델이며 pixel/patch localization map을 정의하지 않는다. 현재 코드의 TransMIL localization은 최종 patch token에 bag classifier의 positive-class linear weight를 공유해 계산한 sigmoid score이다. 따라서 bag classification 경로는 TransMIL adaptation이지만, localization branch는 이 프로젝트에서 추가한 방식으로 명시해야 한다.
+
+## 6. Objective는 어디에 붙는가
+
+```mermaid
+flowchart TB
+    H["ABMIL or TransMIL"] --> BL["Bag logits"]
+    H --> PF["Final patch features"]
+    H --> AT["Patch attention / score"]
+
+    BL --> CE["Bag cross entropy"]
+
+    PF --> NCE["NCE"]
+    AT --> NCE
+    LAB["Bag labels"] --> NCE
+    NCE --> SUM["Total loss"]
+    CE --> SUM
+
+    PF --> FLAT["Flatten batch and patch axes"]
+    FLAT --> SIG["LeJEPA SIGReg: Epps–Pulley + random slicing"]
+    SIG --> SUM
+```
+
+Objective는 backbone 앞이나 head 뒤에 별도의 모델로 붙는 것이 아니라, MIL head가 내보낸 bag logits·patch feature·attention에서 계산되는 학습 loss branch이다. 추론 모델 구조는 objective에 관계없이 같다.
+
+### `none`: bag classification baseline
+
+\[
+\mathcal{L} = \mathcal{L}_{CE}(\hat y, y)
+\]
+
+이미지 단위 label만 사용하며 localization mask는 학습 loss에 들어가지 않는다.
+
+### `nce`: seed-dependent random-batch NCE
+
+다른 objective와 같이 train set 전체를 매 epoch 시드 기반으로 shuffle하고 replacement 없이 한 번씩 사용한다. Batch에 positive와 negative bag이 모두 있을 때만 NCE가 활성화되며, 그렇지 않은 batch에서는 NCE loss가 0이다. 따라서 seed에 따라 NCE 활성 비율이 달라질 수 있고 이 비율은 매 epoch JSON/history에 기록된다.
+
+### `nce_balanced`: 4:4 balanced-batch NCE
+
+모든 mini-batch를 negative 4개와 positive 4개로 구성하므로 NCE가 모든 batch에서 활성화된다. Train 128개, batch 8 기준으로 epoch당 16 update와 클래스별 64 draw를 사용한다. 원래 train 분포가 21 negative / 107 positive이므로 negative는 재표집되고 positive는 epoch당 부분 표본된다. 즉 이 버전은 NCE만이 아니라 CE가 보는 클래스 노출도 균등해지므로 별도 sampling ablation으로 보고해야 한다.
+
+### 공통 NCE 계산
+
+1. Positive bag에서 attention 상위 10% patch token을 positive로 선택한다.
+2. 선택된 positive token의 평균을 normalized positive prototype으로 사용한다.
+3. Negative bag token pool에서 정확히 128개를 seed-dependent random sampling한다.
+4. Positive prototype을 class 0으로 둔 cross entropy를 temperature 0.07로 계산한다.
+
+\[
+\mathcal{L} = \mathcal{L}_{CE} + 0.1\mathcal{L}_{NCE}
+\]
+
+이 NCE는 수학적으로 유효한 project-specific attention-guided prototype NCE이지만, 특정 공식 repository의 코드를 그대로 복제한 구현은 아니다.
+
+### `lejepa`: SIGReg regularization
+
+MIL head의 최종 patch feature \([B,N,512]\)를 \([B\!\times\!N,512]\)로 flatten한 뒤, pinned `lejepa` package의 `EppsPulley`와 `SlicingUnivariateTest`를 적용한다.
+
+\[
+\mathcal{L} = \mathcal{L}_{CE} + 0.1\mathcal{L}_{SIGReg}
+\]
+
+이 경로는 LeJEPA의 SIGReg component를 공식 패키지로 계산하지만, multi-view encoder·projector·invariance objective를 포함한 full LeJEPA training pipeline은 아니다. 따라서 결과 표에서는 `LeJEPA/SIGReg auxiliary regularization`으로 부르는 편이 정확하다.
+
+## 7. Dense-mask Upperbound
+
+```mermaid
+flowchart LR
+    I["입력 이미지"] --> FE["Frozen pretrained backbone"]
+    FE --> PT["Cached patch tokens"]
+    PT --> PS["PatchSeg: MLP per token"]
+    PT --> DP["DPT-style segmentation decoder"]
+    PS --> PM["Patch-grid mask logits"]
+    DP --> PX["Input-resolution pixel logits"]
+    GT["Dense ground-truth mask"] --> L["BCE + Dice"]
+    PM --> L
+    PX --> L
+```
+
+Upperbound는 image label만 사용하는 ABMIL/TransMIL과 달리 dense mask를 학습 target으로 사용한다. 따라서 같은 head factor로 합쳐 비교하면 안 되며, 약지도 localization의 성능 상한 참고선으로 사용한다.
+
+- `PatchSeg`: 각 patch token에 `Linear → GELU → Linear(1)`을 적용해 patch-grid mask를 예측한다.
+- `DPT`: TIPSv2 repository의 `SegmentationDecoder`를 사용한다. 현재 adapter는 단일 최종 feature map과 mean-derived CLS token을 4개 intermediate level로 복제해 decoder에 제공한다. 따라서 decoder module은 공식 TIPSv2 구현이지만, true multi-stage backbone feature pyramid을 넣는 full official DPT pipeline과는 다르다.
+
+\[
+\mathcal{L}_{upper} = \mathcal{L}_{BCE}(M, M^*) + \mathcal{L}_{Dice}(M, M^*)
+\]
+
+## 8. 학습·평가 흐름
+
+```mermaid
+flowchart LR
+    S["Fixed split seed 1234"] --> TR["Train 60%"]
+    S --> VA["Validation 20%"]
+    S --> TE["Test 20%"]
+    ES["Experiment seed 42 / 24 / 12"] --> TR
+    TR --> E["50 epochs, batch 8, accumulation 1"]
+    E --> BV["Select best checkpoint by validation patch-grid positive IoU"]
+    VA --> BV
+    BV --> VT["Select threshold on validation"]
+    VT --> FT["Apply fixed validation threshold to test"]
+    TE --> FT
+    FT --> J["Per-run metrics/history"]
+    J --> PKG["experiment_results.json"]
+```
+
+Split membership은 학습 seed와 무관하게 seed 1234로 고정된다. Seed 42, 24, 12는 model initialization, train sampling order, optimization randomness, 그리고 augmentation을 켰 경우의 augmentation randomness에만 영향을 준다. 기본 LoRA runner는 train augmentation을 켜지 않는다. Validation과 test loader는 shuffle하지 않는다.
+
+모든 regime의 실제 mini-batch와 effective batch는 8이며 gradient accumulation은 1이다. Weak-MIL checkpoint는 validation patch-grid positive IoU로 선택한다. 그 뒤 grid threshold와 pixel threshold를 validation에서 각각 선택하고 test에 고정 적용한다. 최종 primary endpoint는 validation-selected pixel threshold에서의 positive-sample test pixel IoU이다. Test 결과를 보고 checkpoint나 threshold를 다시 선택하지 않는다.
+
+현재 optimizer 설정은 다음과 같다.
+
+| Regime | Trainable parameters | Learning rate | Weight decay | CE label smoothing |
+|---|---|---|---:|---:|
+| Frozen Cached | MIL head | head `3e-4` | `1e-4` | `0.0` |
+| LoRA r=4/r=8 | encoder LoRA + MIL head | LoRA `1e-4`, head `3e-4` | `1e-4` | `0.2` |
+| Upperbound | PatchSeg/DPT head | head `3e-4` | `1e-4` | N/A |
+
+즉 batch 크기와 auxiliary objective 설정은 맞춰져 있지만 Frozen Cached와 LoRA의 CE label smoothing은 현재 완전히 같지 않다. 순수한 backbone adaptation 효과만 주장하려면 이 차이를 통일하거나 ablation으로 보고해야 한다.
+
+## 9. 결과를 비교하는 방법
+
+공정한 비교 단위는 다음과 같다.
+
+1. Frozen–LoRA 비교: backbone, MIL head, objective, seed를 모두 맞춘다.
+2. ABMIL–TransMIL 비교: 같은 weak-MIL regime 안에서만 비교한다.
+3. PatchSeg–DPT 비교: 같은 dense-mask Upperbound 안에서만 비교한다.
+4. Weak-MIL–Upperbound 비교: 동일 supervision 비교가 아니라 image-label 학습과 dense-mask 상한의 격차로 해석한다.
+5. `nce`–`nce_balanced` 비교: objective 수식은 같지만 batch sampling과 CE class exposure가 다른 sampling ablation으로 해석한다.
+6. 최종 보고: seed 42, 24, 12의 mean, sample SD, 개별 run을 함께 제시한다.
+
+최종 `experiment_results.json`은 각 run의 전체 metrics·history·sampling metadata와 regime/backbone/head/objective별 분석을 하나의 패키지로 저장한다.
