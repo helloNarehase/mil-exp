@@ -57,7 +57,13 @@ other objectives, while `nce_balanced` uses exactly 4 negative and 4 positive ba
 per mini-batch. The balanced variant preserves 16 updates per epoch and therefore
 draws 64 examples per class; it resamples the minority class between batches and
 epochs. Both variants sample exactly 128 negative patch tokens per active batch for
-every backbone. The sampling scheme, class draws, CE/NCE losses, and NCE activation
+every backbone. Selected patch features pass through a learned 512→512→128
+projection head; each high-attention positive patch is paired with a different
+high-attention patch from the same positive bag and competes against the 128
+projected negative-bag patches using one-positive InfoNCE. The image/bag is the
+underlying sample; multi-view image augmentation is not required for this pair
+definition. The sampling scheme,
+class draws, CE/InfoNCE losses, and NCE activation
 fraction are stored in each run's metrics.
 
 `run_exp.sh` queries `nvidia-smi` and dynamically dispatches jobs to every visible

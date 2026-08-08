@@ -18,6 +18,7 @@ for seed in ${SEEDS}; do
     --info-nce-temp "$INFO_NCE_TEMP" \
     --info-nce-top-k-percent "$INFO_NCE_TOP_K_PERCENT" \
     --info-nce-negative-tokens "$INFO_NCE_NEGATIVE_TOKENS" \
+    --info-nce-projection-dim "$INFO_NCE_PROJECTION_DIM" \
     --lejepa-num-slices "$LEJEPA_NUM_SLICES" \
     --split-seed "$SPLIT_SEED" \
     --seed "$seed"

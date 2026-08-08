@@ -22,7 +22,12 @@ from .encoders import available_encoders, build_encoder, requested_encoder_specs
 from .lora import inject_lora, mark_lora_trainable, trainable_parameter_count
 from .metrics import best_threshold, threshold_iou
 from .models import build_head
-from .train import build_lejepa_loss, info_nce_loss
+from .train import (
+    INFO_NCE_VERSION,
+    ContrastiveProjectionHead,
+    build_lejepa_loss,
+    info_nce_loss,
+)
 from .utils import auto_device, ensure_dir, merge_json_results, project_root, seed_everything
 
 
@@ -109,6 +114,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--info-nce-temp", "--info-nec-temp", dest="info_nce_temp", type=float, default=0.07)
     parser.add_argument("--info-nce-top-k-percent", "--info-nec-top-k-percent", dest="info_nce_top_k_percent", type=float, default=0.1)
     parser.add_argument("--info-nce-negative-tokens", type=int, default=128)
+    parser.add_argument("--info-nce-projection-dim", type=int, default=128)
     parser.add_argument("--lejepa-num-slices", type=int, default=128, help="Number of random slices for LeJEPA/SIGReg.")
     parser.add_argument("--lejepa-t-max", type=float, default=3.0, help="Maximum integration point for LeJEPA/SIGReg.")
     parser.add_argument("--lejepa-n-points", type=int, default=17, help="Odd number of integration points for LeJEPA/SIGReg.")
@@ -139,6 +145,8 @@ def parse_args() -> argparse.Namespace:
         parser.error("--info-nce-top-k-percent must be in (0, 1] when NCE is enabled.")
     if nce_enabled and args.objective_weight > 0.0 and args.info_nce_negative_tokens < 1:
         parser.error("--info-nce-negative-tokens must be >= 1 when NCE is enabled.")
+    if nce_enabled and args.objective_weight > 0.0 and args.info_nce_projection_dim < 1:
+        parser.error("--info-nce-projection-dim must be >= 1 when NCE is enabled.")
     if "lejepa" in args.objectives and args.objective_weight > 0.0 and args.lejepa_num_slices <= 0:
         parser.error("--lejepa-num-slices must be > 0 when LeJEPA is enabled.")
     if "lejepa" in args.objectives and args.objective_weight > 0.0 and args.lejepa_t_max <= 0.0:
@@ -284,7 +292,11 @@ def configure_model(encoder_name: str, model_name: str, tuning: str, device: tor
 
 
 def optimizer_for(model: nn.Module, tuning: str, args: argparse.Namespace) -> torch.optim.Optimizer:
-    head_params = [parameter for parameter in model.head.parameters() if parameter.requires_grad]
+    head_params = [
+        parameter
+        for name, parameter in model.named_parameters()
+        if not name.startswith("encoder.") and parameter.requires_grad
+    ]
     encoder_params = [parameter for parameter in model.encoder.parameters() if parameter.requires_grad]
     groups: list[dict[str, object]] = []
     if encoder_params:
@@ -305,6 +317,7 @@ def train_one_epoch(
     info_nce_temp: float = 0.07,
     info_nce_top_k_percent: float = 0.1,
     info_nce_negative_tokens: int = 128,
+    info_nce_projector: nn.Module | None = None,
     lejepa_loss_fn: nn.Module | None = None,
     grad_accum_steps: int = 1,
 ) -> dict[str, float]:
@@ -325,12 +338,15 @@ def train_one_epoch(
         loss = ce_loss
         nce_loss = images.new_zeros(())
         if objective.startswith("nce") and objective_weight > 0.0:
+            if info_nce_projector is None:
+                raise RuntimeError("InfoNCE objective selected without a projection head.")
             nce_loss = info_nce_loss(
                 output["feat"],
                 output["attention"],
                 labels,
                 temperature=info_nce_temp,
                 top_k_percent=info_nce_top_k_percent,
+                projector=info_nce_projector,
                 negative_tokens=info_nce_negative_tokens,
             )
             nce_active_batches += int((labels == 0).any() and (labels == 1).any())
@@ -452,6 +468,7 @@ def load_completed_result(
     require_checkpoint: bool,
     expected_batch_size: int,
     expected_grad_accum_steps: int,
+    expected_objective: str,
 ) -> dict[str, Any] | None:
     metrics_path = run_dir / "metrics.json"
     checkpoint_path = run_dir / "best_trainable.pt"
@@ -464,6 +481,8 @@ def load_completed_result(
     if int(result.get("batch_size", -1)) != expected_batch_size:
         return None
     if int(result.get("grad_accum_steps", 1)) != expected_grad_accum_steps:
+        return None
+    if expected_objective.startswith("nce") and result.get("info_nce_version") != INFO_NCE_VERSION:
         return None
     return result
 
@@ -487,6 +506,7 @@ def run_experiment(
             require_checkpoint=args.save_checkpoints,
             expected_batch_size=expected_batch_size,
             expected_grad_accum_steps=args.grad_accum_steps,
+            expected_objective=objective,
         )
         if completed is not None:
             print(f"skip completed {run_dir.name}", flush=True)
@@ -511,6 +531,16 @@ def run_experiment(
             train_loader.generator.manual_seed(args.seed)
         sampling_scheme = "seeded_random_without_replacement"
     model, model_meta = configure_model(encoder_name, model_name, tuning, device)
+    info_nce_projector = None
+    if objective.startswith("nce"):
+        info_nce_projector = ContrastiveProjectionHead(512, args.info_nce_projection_dim).to(device)
+        model.add_module("contrastive_projector", info_nce_projector)
+        projector_params = sum(parameter.numel() for parameter in info_nce_projector.parameters())
+        model_meta["contrastive_projector_params"] = projector_params
+        model_meta["trainable_params"] += projector_params
+        model_meta["total_params"] += projector_params
+    else:
+        model_meta["contrastive_projector_params"] = 0
     optimizer = optimizer_for(model, tuning, args)
 
     scheduler = None
@@ -539,6 +569,7 @@ def run_experiment(
             info_nce_temp=args.info_nce_temp,
             info_nce_top_k_percent=args.info_nce_top_k_percent,
             info_nce_negative_tokens=args.info_nce_negative_tokens,
+            info_nce_projector=info_nce_projector,
             lejepa_loss_fn=lejepa_loss_fn,
             grad_accum_steps=args.grad_accum_steps,
         )
@@ -604,6 +635,8 @@ def run_experiment(
         "info_nce_temp": args.info_nce_temp,
         "info_nce_top_k_percent": args.info_nce_top_k_percent,
         "info_nce_negative_tokens": args.info_nce_negative_tokens,
+        "info_nce_projection_dim": args.info_nce_projection_dim,
+        "info_nce_version": INFO_NCE_VERSION if objective.startswith("nce") else None,
         "train_sampling": sampling_scheme,
         "balanced_class_draws_per_epoch": len(train_loader) * (metadata["batch_size"] // 2) if objective == "nce_balanced" else None,
         "lejepa_num_slices": args.lejepa_num_slices,

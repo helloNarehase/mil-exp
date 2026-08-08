@@ -204,18 +204,31 @@ Objective는 backbone 앞이나 head 뒤에 별도의 모델로 붙는 것이 �
 
 모든 mini-batch를 negative 4개와 positive 4개로 구성하므로 NCE가 모든 batch에서 활성화된다. Train 128개, batch 8 기준으로 epoch당 16 update와 클래스별 64 draw를 사용한다. 원래 train 분포가 21 negative / 107 positive이므로 negative는 재표집되고 positive는 epoch당 부분 표본된다. 즉 이 버전은 NCE만이 아니라 CE가 보는 클래스 노출도 균등해지므로 별도 sampling ablation으로 보고해야 한다.
 
-### 공통 NCE 계산
+### 공통 attention-selected intra-bag InfoNCE 계산
 
-1. Positive bag에서 attention 상위 10% patch token을 positive로 선택한다.
-2. 선택된 positive token의 평균을 normalized positive prototype으로 사용한다.
-3. Negative bag token pool에서 정확히 128개를 seed-dependent random sampling한다.
-4. Positive prototype을 class 0으로 둔 cross entropy를 temperature 0.07로 계산한다.
+1. MIL head의 512-dimensional patch feature를 학습 가능한 `Linear(512,512) → ReLU → Linear(512,128)` projection head에 통과시킨 뒤 L2 normalize한다.
+2. Positive bag에서 attention 상위 10% patch를 선택한다. `topk` index 선택은 non-differentiable하므로 InfoNCE gradient가 attention score 자체로 직접 흐르지는 않는다.
+3. 선택된 각 patch를 query로 사용하고, 같은 positive bag에서 선택된 다른 patch 하나를 positive key로 pair한다. Prototype이나 class mean은 사용하지 않는다.
+4. Negative bag의 projected patch pool에서 정확히 128개를 seed-dependent random sampling해 negative key로 사용한다.
+5. Positive key를 logit column 0에 두고 128개 negative key와 경쟁시키는 one-positive InfoNCE cross entropy를 temperature 0.07로 계산한다.
 
 \[
-\mathcal{L} = \mathcal{L}_{CE} + 0.1\mathcal{L}_{NCE}
+q_i=g(h_i), \qquad k_i^+=g(h_{\pi(i)}), \qquad k_j^-=g(h_j^-)
 \]
 
-이 NCE는 수학적으로 유효한 project-specific attention-guided prototype NCE이지만, 특정 공식 repository의 코드를 그대로 복제한 구현은 아니다.
+\[
+\mathcal{L}_{InfoNCE}^{(i)} =
+-\log
+\frac{\exp(\operatorname{sim}(q_i,k_i^+)/\tau)}
+{\exp(\operatorname{sim}(q_i,k_i^+)/\tau)+
+\sum_{j=1}^{128}\exp(\operatorname{sim}(q_i,k_j^-)/\tau)}
+\]
+
+\[
+\mathcal{L} = \mathcal{L}_{CE} + 0.1\mathcal{L}_{InfoNCE}
+\]
+
+이 loss의 softmax 구조는 표준 one-positive InfoNCE이다. InfoNCE의 필수 요소는 multi-view augmentation이 아니라 같은 underlying sample에서 유래한 query–positive key와 negative key의 정의이다. 여기서 underlying sample은 image/bag이며, \(q_i\)와 \(k_i^+\)는 같은 positive bag에서 attention으로 선택된 서로 다른 patch 표현이고, \(k_j^-\)는 negative bag patch 표현이다. Positive bag의 모든 patch가 실제 positive instance라는 보장은 없으므로 attention top-k가 pseudo-positive selector로 작동한다. 보고시 `supervised attention-selected intra-bag InfoNCE`라고 명명한다.
 
 ### `lejepa`: SIGReg regularization
 

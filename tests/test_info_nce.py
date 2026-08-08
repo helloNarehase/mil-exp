@@ -2,20 +2,31 @@ from __future__ import annotations
 
 import pytest
 import torch
+from torch import nn
 
-from mil.train import info_nce_loss
+from mil.train import ContrastiveProjectionHead, info_nce_loss
 
 
 def test_info_nce_uses_fixed_negative_token_budget_and_backpropagates() -> None:
     features = torch.randn(8, 196, 16, requires_grad=True)
     attention = torch.softmax(torch.randn(8, 196), dim=1)
     labels = torch.tensor([0, 1, 1, 1, 1, 1, 1, 1])
+    projector = ContrastiveProjectionHead(16, 8)
 
-    loss = info_nce_loss(features, attention, labels, 0.07, 0.1, negative_tokens=128)
+    loss = info_nce_loss(
+        features,
+        attention,
+        labels,
+        0.07,
+        0.1,
+        projector=projector,
+        negative_tokens=128,
+    )
     loss.backward()
 
     assert torch.isfinite(loss)
     assert features.grad is not None
+    assert all(parameter.grad is not None for parameter in projector.parameters())
 
 
 def test_info_nce_rejects_insufficient_negative_tokens() -> None:
@@ -24,4 +35,33 @@ def test_info_nce_rejects_insufficient_negative_tokens() -> None:
     labels = torch.tensor([0, 1])
 
     with pytest.raises(ValueError, match="requested 128 negative tokens"):
-        info_nce_loss(features, attention, labels, 0.07, 0.1, negative_tokens=128)
+        info_nce_loss(
+            features,
+            attention,
+            labels,
+            0.07,
+            0.1,
+            projector=nn.Identity(),
+            negative_tokens=128,
+        )
+
+
+def test_info_nce_prefers_the_paired_positive_over_negative_keys() -> None:
+    features = torch.zeros(2, 128, 2)
+    features[0, :, 1] = 1.0
+    features[1, :2, 0] = 1.0
+    attention = torch.zeros(2, 128)
+    attention[1, :2] = 1.0
+    labels = torch.tensor([0, 1])
+
+    loss = info_nce_loss(
+        features,
+        attention,
+        labels,
+        temperature=0.07,
+        top_k_percent=0.01,
+        projector=nn.Identity(),
+        negative_tokens=128,
+    )
+
+    assert loss.item() < 1e-3

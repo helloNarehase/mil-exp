@@ -27,6 +27,21 @@ from .metrics import best_threshold, threshold_iou
 from .models import build_head
 from .utils import auto_device, ensure_dir, merge_json_results, project_root, seed_everything
 
+INFO_NCE_VERSION = "attention_selected_intra_bag_pairs_v1"
+
+
+class ContrastiveProjectionHead(nn.Module):
+    def __init__(self, input_dim: int = 512, output_dim: int = 128) -> None:
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(input_dim, input_dim),
+            nn.ReLU(),
+            nn.Linear(input_dim, output_dim),
+        )
+
+    def forward(self, features: torch.Tensor) -> torch.Tensor:
+        return self.net(features.float())
+
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Weakly supervised ABMIL/TransMIL baseline.")
@@ -95,6 +110,7 @@ def parse_args() -> argparse.Namespace:
         default=128,
         help="Fixed number of negative patch tokens sampled per mixed-class batch.",
     )
+    parser.add_argument("--info-nce-projection-dim", type=int, default=128)
     parser.add_argument("--lejepa-num-slices", type=int, default=128, help="Number of random slices for LeJEPA/SIGReg.")
     parser.add_argument("--lejepa-t-max", type=float, default=3.0, help="Maximum integration point for LeJEPA/SIGReg.")
     parser.add_argument("--lejepa-n-points", type=int, default=17, help="Odd number of integration points for LeJEPA/SIGReg.")
@@ -115,6 +131,8 @@ def parse_args() -> argparse.Namespace:
         parser.error("--info-nce-top-k-percent must be in (0, 1] when NCE is enabled.")
     if nce_enabled and args.objective_weight > 0.0 and args.info_nce_negative_tokens < 1:
         parser.error("--info-nce-negative-tokens must be >= 1 when NCE is enabled.")
+    if nce_enabled and args.objective_weight > 0.0 and args.info_nce_projection_dim < 1:
+        parser.error("--info-nce-projection-dim must be >= 1 when NCE is enabled.")
     if "lejepa" in args.objectives and args.objective_weight > 0.0 and args.lejepa_num_slices <= 0:
         parser.error("--lejepa-num-slices must be > 0 when LeJEPA is enabled.")
     if "lejepa" in args.objectives and args.objective_weight > 0.0 and args.lejepa_t_max <= 0.0:
@@ -180,6 +198,7 @@ def info_nce_loss(
     labels: torch.Tensor,
     temperature: float,
     top_k_percent: float,
+    projector: nn.Module,
     negative_tokens: int = 128,
 ) -> torch.Tensor:
     positive_bags = labels == 1
@@ -188,26 +207,35 @@ def info_nce_loss(
         return features.new_zeros(())
 
     num_tokens = features.shape[1]
-    top_k = max(1, int(num_tokens * top_k_percent))
+    top_k = max(2, int(num_tokens * top_k_percent))
     top_k = min(top_k, num_tokens)
+    if top_k < 2:
+        raise ValueError("InfoNCE requires at least two selected positive tokens per bag.")
 
-    positive_tokens: list[torch.Tensor] = []
-    for bag_features, bag_attention in zip(features[positive_bags], attention[positive_bags], strict=True):
-        top_indices = torch.topk(bag_attention, k=top_k).indices
-        positive_tokens.append(bag_features[top_indices])
+    projected = F.normalize(projector(features), p=2, dim=-1)
+    anchors: list[torch.Tensor] = []
+    positive_keys: list[torch.Tensor] = []
+    for bag_projected_all, bag_attention in zip(projected[positive_bags], attention[positive_bags], strict=True):
+        top_indices = torch.topk(bag_attention.detach(), k=top_k).indices
+        bag_projected = bag_projected_all[top_indices]
+        anchors.append(bag_projected)
+        # The bag/image is the underlying sample. Pair each selected query with
+        # another high-attention key from that same bag; no augmentation view
+        # or class-level prototype is required by the InfoNCE objective.
+        positive_keys.append(torch.roll(bag_projected, shifts=1, dims=0))
 
-    positives = F.normalize(torch.cat(positive_tokens, dim=0), p=2, dim=1)
-    negatives = features[negative_bags].flatten(0, 1)
+    queries = torch.cat(anchors, dim=0)
+    positives = torch.cat(positive_keys, dim=0)
+    negatives = projected[negative_bags].flatten(0, 1)
     if negatives.shape[0] < negative_tokens:
         raise ValueError(
             f"NCE requested {negative_tokens} negative tokens, but the batch only has {negatives.shape[0]}."
         )
     selected = torch.randperm(negatives.shape[0], device=negatives.device)[:negative_tokens]
-    negatives = F.normalize(negatives[selected], p=2, dim=1)
-    positive_proto = F.normalize(positives.mean(dim=0, keepdim=True), p=2, dim=1)
+    negatives = negatives[selected]
 
-    positive_logits = positives @ positive_proto.T
-    negative_logits = positives @ negatives.T
+    positive_logits = (queries * positives).sum(dim=1, keepdim=True)
+    negative_logits = queries @ negatives.T
     logits = torch.cat([positive_logits, negative_logits], dim=1) / temperature
     targets = torch.zeros(logits.shape[0], dtype=torch.long, device=features.device)
     return F.cross_entropy(logits, targets)
@@ -318,6 +346,7 @@ def train_one_epoch(
     info_nce_temp: float = 0.07,
     info_nce_top_k_percent: float = 0.1,
     info_nce_negative_tokens: int = 128,
+    info_nce_projector: nn.Module | None = None,
     lejepa_loss_fn: nn.Module | None = None,
 ) -> dict[str, float]:
     model.train()
@@ -339,12 +368,15 @@ def train_one_epoch(
         nce_loss = features.new_zeros(())
 
         if objective.startswith("nce") and objective_weight > 0.0:
+            if info_nce_projector is None:
+                raise RuntimeError("InfoNCE objective selected without a projection head.")
             nce_loss = info_nce_loss(
                 output["feat"],
                 output["attention"],
                 labels,
                 temperature=info_nce_temp,
                 top_k_percent=info_nce_top_k_percent,
+                projector=info_nce_projector,
                 negative_tokens=info_nce_negative_tokens,
             )
             nce_active_batches += int((labels == 0).any() and (labels == 1).any())
@@ -482,6 +514,10 @@ def run_experiment(
     test_loader = DataLoader(test_dataset, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers, collate_fn=_collate_features)
 
     model = build_head(model_name, input_dim=int(cache["feature_dim"])).to(device)
+    info_nce_projector = None
+    if objective.startswith("nce"):
+        info_nce_projector = ContrastiveProjectionHead(512, args.info_nce_projection_dim).to(device)
+        model.add_module("contrastive_projector", info_nce_projector)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
 
     scheduler = None
@@ -511,6 +547,7 @@ def run_experiment(
             info_nce_temp=args.info_nce_temp,
             info_nce_top_k_percent=args.info_nce_top_k_percent,
             info_nce_negative_tokens=args.info_nce_negative_tokens,
+            info_nce_projector=info_nce_projector,
             lejepa_loss_fn=lejepa_loss_fn,
         )
         val_metrics = evaluate(model, val_loader, criterion, device, grid_size, args.thresholds)
@@ -564,6 +601,8 @@ def run_experiment(
         "info_nce_temp": args.info_nce_temp,
         "info_nce_top_k_percent": args.info_nce_top_k_percent,
         "info_nce_negative_tokens": args.info_nce_negative_tokens,
+        "info_nce_projection_dim": args.info_nce_projection_dim,
+        "info_nce_version": INFO_NCE_VERSION if objective.startswith("nce") else None,
         "batch_size": args.batch_size,
         "effective_batch_size": args.batch_size,
         "train_sampling": sampling_scheme,
