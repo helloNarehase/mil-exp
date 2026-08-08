@@ -4,6 +4,18 @@ source "$(dirname "$0")/_common.sh"
 
 OUTPUT_DIR="${FROZEN_OUTPUT_DIR:-$EXPERIMENT_ROOT/outputs}"
 
+# DPT upper-bound jobs for the three seeds can run concurrently. Build the
+# versioned four-layer cache once in the serialized backbone cache phase first.
+if [[ " ${DENSE_HEADS} " == *" dpt "* ]]; then
+  "$EXPERIMENT_PYTHON" -m mil.train_upperbound \
+    --data-root "$DATA_ROOT" \
+    --feature-dir "$OUTPUT_DIR" \
+    --encoders "${BACKBONE_ARGS[@]}" \
+    --heads dpt \
+    --split-seed "$SPLIT_SEED" \
+    --cache-only
+fi
+
 for seed in ${SEEDS}; do
   "$EXPERIMENT_PYTHON" -m mil.train \
     --data-root "$DATA_ROOT" \

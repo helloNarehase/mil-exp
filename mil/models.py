@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import math
+import os
 
 import torch
 import torch.nn.functional as F
 from nystrom_attention import NystromAttention
 from torch import nn
+
+
+DPT_IMPLEMENTATION_VERSION = "tipsv2_four_intermediate_features_v2"
 
 
 class ABMILHead(nn.Module):
@@ -165,31 +169,57 @@ class DPTSegHead(nn.Module):
         grid_size: tuple[int, int],
         output_size: tuple[int, int],
         hidden_dim: int = 256,
+        readout_type: str = "project",
     ) -> None:
         super().__init__()
         import sys
         from pathlib import Path
         root = Path(__file__).resolve().parents[1]
-        tipsv2_path = str(root / "base_models" / "tipsv2")
+        base_models_root = Path(os.environ.get("BASE_MODELS_ROOT", root / "base_models")).expanduser().resolve()
+        tipsv2_path = str(base_models_root / "tipsv2")
         if tipsv2_path not in sys.path:
             sys.path.insert(0, tipsv2_path)
         from tips.pytorch.decoders import SegmentationDecoder
 
+        if readout_type not in {"project", "ignore"}:
+            raise ValueError(f"Unsupported DPT readout type: {readout_type}")
         self.grid_size = grid_size
         self.output_size = output_size
+        self.readout_type = readout_type
         self.decoder = SegmentationDecoder(
             num_classes=1,
             input_embed_dim=input_dim,
             channels=hidden_dim,
-            readout_type="project",
+            post_process_channels=(input_dim // 8, input_dim // 4, input_dim // 2, input_dim),
+            readout_type=readout_type,
         )
 
-    def forward(self, features: torch.Tensor) -> dict[str, torch.Tensor]:
-        batch, num_tokens, feature_dim = features.shape
-        height, width = self.grid_size
-        x = features.float().transpose(1, 2).reshape(batch, feature_dim, height, width)
-        cls_token = x.mean(dim=(2, 3))
-        intermediates = [(cls_token, x)] * 4
+    def forward(
+        self,
+        features: torch.Tensor,
+        class_tokens: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        if features.ndim != 5 or features.shape[1] != 4:
+            raise ValueError(
+                "DPT requires feature maps shaped (batch, 4, channels, height, width), "
+                f"got {tuple(features.shape)}."
+            )
+        if self.readout_type == "project":
+            if class_tokens is None or class_tokens.ndim != 3 or class_tokens.shape[1] != 4:
+                shape = None if class_tokens is None else tuple(class_tokens.shape)
+                raise ValueError(f"DPT requires actual CLS tokens shaped (batch, 4, channels), got {shape}.")
+            if features.shape[:2] != class_tokens.shape[:2] or features.shape[2] != class_tokens.shape[2]:
+                raise ValueError(
+                    f"DPT feature/CLS dimensions disagree: {tuple(features.shape)} vs {tuple(class_tokens.shape)}."
+                )
+        if tuple(features.shape[-2:]) != self.grid_size:
+            raise ValueError(
+                f"DPT feature grid {tuple(features.shape[-2:])} does not match configured {self.grid_size}."
+            )
+        intermediates = []
+        for index in range(4):
+            cls_token = None if class_tokens is None else class_tokens[:, index].float()
+            intermediates.append((cls_token, features[:, index].float()))
         logits = self.decoder(intermediates, image_size=self.output_size).squeeze(1)
         return {"seg_logits": logits, "attention": torch.sigmoid(logits)}
 
@@ -199,9 +229,15 @@ def build_seg_head(
     input_dim: int,
     grid_size: tuple[int, int],
     output_size: tuple[int, int] | None = None,
+    dpt_readout_type: str = "project",
 ) -> nn.Module:
     if name == "patchseg":
         return PatchSegHead(input_dim=input_dim, grid_size=grid_size)
     if name == "dpt":
-        return DPTSegHead(input_dim=input_dim, grid_size=grid_size, output_size=output_size or grid_size)
+        return DPTSegHead(
+            input_dim=input_dim,
+            grid_size=grid_size,
+            output_size=output_size or grid_size,
+            readout_type=dpt_readout_type,
+        )
     raise ValueError(f"Unknown segmentation head: {name}")

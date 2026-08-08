@@ -24,6 +24,8 @@ class EncoderSpec:
     image_size: int
     mean: tuple[float, float, float]
     std: tuple[float, float, float]
+    dpt_intermediate_layers: tuple[int, int, int, int]
+    dpt_readout_type: str
     repo_dir: Path | None = None
     weights_path: Path | None = None
 
@@ -51,6 +53,8 @@ def requested_encoder_specs() -> dict[str, EncoderSpec]:
             image_size=256,
             mean=(0.485, 0.456, 0.406),
             std=(0.229, 0.224, 0.225),
+            dpt_intermediate_layers=(2, 5, 8, 11),
+            dpt_readout_type="project",
             repo_dir=base_models_root / "eupe" / "EUPE",
             weights_path=base_models_root / "eupe" / "weights" / "EUPE-ViT-B.pt",
         ),
@@ -63,6 +67,8 @@ def requested_encoder_specs() -> dict[str, EncoderSpec]:
             image_size=256,
             mean=(0.485, 0.456, 0.406),
             std=(0.229, 0.224, 0.225),
+            dpt_intermediate_layers=(2, 5, 8, 11),
+            dpt_readout_type="project",
         ),
         "tipsv2": EncoderSpec(
             name="tipsv2",
@@ -73,6 +79,8 @@ def requested_encoder_specs() -> dict[str, EncoderSpec]:
             image_size=448,
             mean=(0.0, 0.0, 0.0),
             std=(1.0, 1.0, 1.0),
+            dpt_intermediate_layers=(2, 5, 8, 11),
+            dpt_readout_type="project",
             repo_dir=base_models_root / "tipsv2",
             weights_path=base_models_root
             / "tipsv2"
@@ -90,6 +98,8 @@ def requested_encoder_specs() -> dict[str, EncoderSpec]:
             image_size=224,
             mean=(0.5, 0.5, 0.5),
             std=(0.5, 0.5, 0.5),
+            dpt_intermediate_layers=(2, 5, 8, 11),
+            dpt_readout_type="project",
         ),
         "pe-lang": EncoderSpec(
             name="pe-lang",
@@ -100,6 +110,8 @@ def requested_encoder_specs() -> dict[str, EncoderSpec]:
             image_size=448,
             mean=(0.5, 0.5, 0.5),
             std=(0.5, 0.5, 0.5),
+            dpt_intermediate_layers=(5, 11, 17, 22),
+            dpt_readout_type="project",
         ),
         "clip": EncoderSpec(
             name="clip",
@@ -110,6 +122,8 @@ def requested_encoder_specs() -> dict[str, EncoderSpec]:
             image_size=224,
             mean=(0.48145466, 0.4578275, 0.40821073),
             std=(0.26862954, 0.26130258, 0.27577711),
+            dpt_intermediate_layers=(2, 5, 8, 11),
+            dpt_readout_type="project",
         ),
         "siglip": EncoderSpec(
             name="siglip",
@@ -120,6 +134,8 @@ def requested_encoder_specs() -> dict[str, EncoderSpec]:
             image_size=224,
             mean=(0.5, 0.5, 0.5),
             std=(0.5, 0.5, 0.5),
+            dpt_intermediate_layers=(2, 5, 8, 11),
+            dpt_readout_type="ignore",
         ),
     }
 
@@ -157,6 +173,16 @@ class EUPEViTB16Encoder(nn.Module):
         outputs = self.model.forward_features(images)
         return outputs["x_norm_patchtokens"]
 
+    def forward_dpt_intermediates(self, images: torch.Tensor) -> list[tuple[torch.Tensor, torch.Tensor]]:
+        outputs = self.model.get_intermediate_layers(
+            images,
+            n=self.spec.dpt_intermediate_layers,
+            reshape=True,
+            return_class_token=True,
+            norm=True,
+        )
+        return [(cls_token, feature_map) for feature_map, cls_token in outputs]
+
 
 class TimmPatchEncoder(nn.Module):
     def __init__(self, spec: EncoderSpec, frozen: bool = True) -> None:
@@ -187,6 +213,40 @@ class TimmPatchEncoder(nn.Module):
             return outputs[:, prefix_tokens:, :]
         raise ValueError(f"Unsupported timm output shape for {self.spec.name}: {tuple(outputs.shape)}")
 
+    def forward_dpt_intermediates(
+        self,
+        images: torch.Tensor,
+    ) -> list[tuple[torch.Tensor | None, torch.Tensor]]:
+        outputs = self.model.forward_intermediates(
+            images,
+            indices=list(self.spec.dpt_intermediate_layers),
+            return_prefix_tokens=True,
+            norm=True,
+            output_fmt="NCHW",
+            intermediates_only=True,
+        )
+        intermediates = []
+        for output in outputs:
+            if isinstance(output, tuple):
+                feature_map, prefix_tokens = output
+            else:
+                feature_map = output
+                prefix_tokens = None
+            if prefix_tokens is None:
+                if self.spec.dpt_readout_type == "ignore":
+                    intermediates.append((None, feature_map))
+                    continue
+                raise RuntimeError(f"{self.spec.name} did not return a CLS prefix token for DPT.")
+            if prefix_tokens.ndim != 3:
+                raise RuntimeError(f"{self.spec.name} returned invalid DPT prefix tokens.")
+            if prefix_tokens.shape[1] < 1:
+                if self.spec.dpt_readout_type == "ignore":
+                    intermediates.append((None, feature_map))
+                    continue
+                raise RuntimeError(f"{self.spec.name} did not return a CLS prefix token for DPT.")
+            intermediates.append((prefix_tokens[:, 0], feature_map))
+        return intermediates
+
 
 class TipsV2PatchEncoder(nn.Module):
     def __init__(self, spec: EncoderSpec, frozen: bool = True) -> None:
@@ -216,6 +276,16 @@ class TipsV2PatchEncoder(nn.Module):
     def forward(self, images: torch.Tensor) -> torch.Tensor:
         outputs = self.model.forward_features(images)
         return outputs["x_norm_patchtokens"]
+
+    def forward_dpt_intermediates(self, images: torch.Tensor) -> list[tuple[torch.Tensor, torch.Tensor]]:
+        outputs = self.model.get_intermediate_layers(
+            images,
+            n=self.spec.dpt_intermediate_layers,
+            reshape=True,
+            return_class_token=True,
+            norm=True,
+        )
+        return [(cls_token, feature_map) for feature_map, cls_token in outputs]
 
 
 def build_encoder(name: str, frozen: bool = True) -> tuple[nn.Module, EncoderSpec]:

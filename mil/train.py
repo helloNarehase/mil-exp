@@ -28,6 +28,7 @@ from .models import build_head
 from .utils import auto_device, ensure_dir, merge_json_results, project_root, seed_everything
 
 INFO_NCE_VERSION = "attention_selected_intra_bag_pairs_v1"
+DPT_FEATURE_CACHE_VERSION = "four_normalized_vit_intermediates_v2"
 
 
 class ContrastiveProjectionHead(nn.Module):
@@ -161,11 +162,19 @@ def _collate_features(batch: list[dict[str, object]]) -> dict[str, object]:
     }
     if "pixel_mask" in batch[0]:
         output["pixel_mask"] = torch.stack([item["pixel_mask"] for item in batch])
+    if "class_tokens" in batch[0]:
+        output["class_tokens"] = torch.stack([item["class_tokens"] for item in batch])
     return output
 
 
 def feature_cache_path(output_dir: Path, encoder_name: str, img_size: int, split_seed: int) -> Path:
     return output_dir / "features" / f"{encoder_name}_img{img_size}_split{split_seed}.pt"
+
+
+def dpt_feature_cache_path(output_dir: Path, encoder_name: str, img_size: int, split_seed: int) -> Path:
+    return output_dir / "dpt_features" / (
+        f"{encoder_name}_img{img_size}_split{split_seed}_{DPT_FEATURE_CACHE_VERSION}.pt"
+    )
 
 
 def ensure_pixel_masks_in_cache(
@@ -332,6 +341,134 @@ def extract_or_load_features(
     }
     ensure_dir(cache_path.parent)
     torch.save(cache, cache_path)
+    return cache
+
+
+def extract_or_load_dpt_features(
+    encoder_name: str,
+    args: argparse.Namespace,
+    device: torch.device,
+) -> dict[str, Any]:
+    """Cache the four normalized ViT intermediates required by the TIPSv2 DPT decoder."""
+    specs = requested_encoder_specs()
+    if encoder_name not in specs:
+        available = ", ".join(sorted(specs)) or "none"
+        raise ValueError(f"Unknown encoder '{encoder_name}'. Supported requested encoders: {available}.")
+    spec = specs[encoder_name]
+    image_size = args.img_size if args.img_size > 0 else spec.image_size
+    if spec.source == "tipsv2" and image_size != spec.image_size:
+        raise ValueError("TIPSv2 checkpoint positional embeddings require the native 448 px image size.")
+
+    cache_path = dpt_feature_cache_path(args.output_dir, encoder_name, image_size, args.split_seed)
+    if cache_path.exists() and not args.force_cache:
+        cache = torch.load(cache_path, map_location="cpu", weights_only=False)
+        if cache.get("dpt_feature_cache_version") == DPT_FEATURE_CACHE_VERSION:
+            return ensure_pixel_masks_in_cache(cache, args.data_root, args.split_seed, cache_path=cache_path)
+
+    encoder, spec = build_encoder(encoder_name)
+    if not hasattr(encoder, "forward_dpt_intermediates"):
+        raise RuntimeError(f"Encoder '{encoder_name}' does not expose DPT intermediate features.")
+    records, coco, split_source = build_records(args.data_root, args.split_seed)
+    encoder.to(device)
+    encoder.eval()
+
+    dataset = TileImageDataset(records, img_size=image_size, mean=spec.mean, std=spec.std)
+    loader = DataLoader(
+        dataset,
+        batch_size=args.feature_batch_size,
+        shuffle=False,
+        num_workers=args.num_workers,
+        collate_fn=_collate_images,
+    )
+
+    feature_maps: list[torch.Tensor] = []
+    class_tokens: list[torch.Tensor] = []
+    final_features: list[torch.Tensor] = []
+    labels: list[int] = []
+    file_names: list[str] = []
+    standard_cache_path = feature_cache_path(args.output_dir, encoder_name, image_size, args.split_seed)
+    write_standard_cache = args.force_cache or not standard_cache_path.exists()
+    grid_size: tuple[int, int] | None = None
+    with torch.inference_mode():
+        for batch in loader:
+            images = batch["image"].to(device)
+            intermediates = encoder.forward_dpt_intermediates(images)
+            if len(intermediates) != 4:
+                raise RuntimeError(f"DPT requires four intermediate layers, got {len(intermediates)}.")
+            maps = torch.stack([feature_map for _, feature_map in intermediates], dim=1)
+            cls_values = [cls_token for cls_token, _ in intermediates]
+            if spec.dpt_readout_type == "project":
+                if any(cls_token is None for cls_token in cls_values):
+                    raise RuntimeError(f"Encoder '{encoder_name}' requires actual CLS tokens for DPT readout.")
+                cls = torch.stack([cls_token for cls_token in cls_values if cls_token is not None], dim=1)
+            else:
+                cls = None
+            if maps.ndim != 5 or (cls is not None and cls.ndim != 3):
+                raise RuntimeError(
+                    f"Invalid DPT intermediate shapes: feature_maps={tuple(maps.shape)} "
+                    f"class_tokens={None if cls is None else tuple(cls.shape)}"
+                )
+            if maps.shape[2] != spec.feature_dim:
+                raise RuntimeError(
+                    f"DPT feature dimension {maps.shape[2]} does not match configured {spec.feature_dim}."
+                )
+            current_grid = (int(maps.shape[-2]), int(maps.shape[-1]))
+            if grid_size is None:
+                grid_size = current_grid
+            elif current_grid != grid_size:
+                raise RuntimeError(f"DPT feature grid changed from {grid_size} to {current_grid}.")
+
+            maps_cpu = maps.detach().cpu().to(torch.float16)
+            feature_maps.extend(maps_cpu.unbind(0))
+            if cls is not None:
+                cls_cpu = cls.detach().cpu().to(torch.float16)
+                class_tokens.extend(cls_cpu.unbind(0))
+            if write_standard_cache:
+                final = maps_cpu[:, -1].flatten(2).transpose(1, 2)
+                final_features.extend(final.unbind(0))
+            labels.extend(int(value) for value in batch["label"].tolist())
+            file_names.extend(batch["file_name"])
+
+    if grid_size is None:
+        raise RuntimeError("Cannot build a DPT cache from an empty dataset.")
+    masks_by_image = build_mask_by_image(coco)
+    masks = [downsample_mask(masks_by_image[record.image_id], grid_size) for record in records]
+    pixel_masks = [resize_mask(masks_by_image[record.image_id], (image_size, image_size)) for record in records]
+    shared = {
+        "encoder": encoder_name,
+        "encoder_source": spec.source,
+        "model_id": spec.model_id,
+        "feature_dim": spec.feature_dim,
+        "patch_size": spec.patch_size,
+        "img_size": image_size,
+        "mean": spec.mean,
+        "std": spec.std,
+        "grid_size": grid_size,
+        "mask_size": [image_size, image_size],
+        "labels": torch.tensor(labels, dtype=torch.long),
+        "masks": torch.stack(masks),
+        "pixel_masks": torch.stack(pixel_masks),
+        "file_names": file_names,
+        "splits": [record.split for record in records],
+        "split_source": split_source,
+        "split_seed": args.split_seed,
+    }
+    cache = {
+        **shared,
+        "features": torch.stack(feature_maps),
+        "dpt_intermediate_layers": list(spec.dpt_intermediate_layers),
+        "dpt_readout_type": spec.dpt_readout_type,
+        "dpt_feature_cache_version": DPT_FEATURE_CACHE_VERSION,
+    }
+    if class_tokens:
+        cache["class_tokens"] = torch.stack(class_tokens)
+    ensure_dir(cache_path.parent)
+    torch.save(cache, cache_path)
+
+    if write_standard_cache:
+        standard_cache = {**shared, "features": torch.stack(final_features)}
+        ensure_dir(standard_cache_path.parent)
+        torch.save(standard_cache, standard_cache_path)
     return cache
 
 

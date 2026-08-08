@@ -206,12 +206,15 @@ class FeatureDataset(Dataset):
     def __init__(self, cache: dict[str, object], split: str, device: torch.device | None = None) -> None:
         self.device = device
         self.features = cache["features"]
+        self.class_tokens = cache.get("class_tokens")
         self.labels = torch.as_tensor(cache["labels"], dtype=torch.long)
         self.masks = cache["masks"]
         self.pixel_masks = cache.get("pixel_masks")
 
         if self.device is not None:
             self.features = self.features.to(self.device)
+            if self.class_tokens is not None:
+                self.class_tokens = self.class_tokens.to(self.device)
             self.labels = self.labels.to(self.device)
             self.masks = self.masks.to(self.device)
             if self.pixel_masks is not None:
@@ -236,6 +239,8 @@ class FeatureDataset(Dataset):
         }
         if self.pixel_masks is not None:
             item["pixel_mask"] = self.pixel_masks[idx].bool()
+        if self.class_tokens is not None:
+            item["class_tokens"] = self.class_tokens[idx].float()
         return item
 
 

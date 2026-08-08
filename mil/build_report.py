@@ -396,7 +396,7 @@ def report_lines(
         "### 2.2 지도 학습 기반 조밀 마스크 세그멘테이션 상한선 (Upper Bound) 모델의 수학적 정의",
         "약지도 학습의 국소화 한계를 파악하기 위해, 입력 이미지 해상도로 리사이즈된 실측(Ground-Truth) 세그멘테이션 마스크를 직접 학습하는 DPT 디코더를 평가합니다.",
         "",
-        "- **DPT (Dense Prediction Transformer) Decoder**: 패치 토큰 시퀀스 $\\mathbf{H} \\in \\mathbb{R}^{L \\times C}$를 3D 공간 텐서 $\\mathbf{F}^{(0)} \\in \\mathbb{R}^{\\frac{H}{P} \\times \\frac{W}{P} \\times C}$로 변형한 후, 디코딩 블록과 업샘플링을 거쳐 입력 이미지 해상도의 마스크를 생성합니다.",
+        "- **DPT (Dense Prediction Transformer) Decoder**: 백본의 서로 다른 4개 intermediate layer에서 normalized patch feature map $\\mathbf{F}^{(l)}$과 실제 CLS token을 추출합니다. TIPSv2 공식 reassemble block이 이를 4개 해상도로 변환하고 bottom-up fusion과 업샘플링을 거쳐 입력 이미지 해상도의 마스크를 생성합니다.",
         "  $$\\mathbf{F}^{(j)} = \\text{Upsample}\\left( \\text{Block}_j\\left(\\mathbf{F}^{(j-1)}\\right) \\right), \\quad j=1, \\dots, K$$",
         "  최종 픽셀 수준 세그멘테이션 예측 확률 맵 $\\mathbf{P} = \\text{Sigmoid}(\\text{Conv}_{1\\times1}(\\mathbf{F}^{(K)})) \\in [0, 1]^{H \\times W}$을 계산합니다.",
         "  실측 픽셀 마스크 $\\mathbf{M}$을 바탕으로 BCE와 Dice 손실을 병합하여 가중치를 학습합니다.",
@@ -654,9 +654,8 @@ def report_lines(
         "지도 학습 상한선 모델로 사용된 **DPT**는 앞서 언급한 MIL의 간접적인 어텐션 분포 추출법과 근본적으로 다른 추론 방식을 갖습니다.",
         "",
         "#### A. 밀집 국소화 복원 프로세스",
-        "1. **2D 텐서 변환**: 이미지 엔코더가 출력한 1D 시퀀스 형태의 패치 토큰 $\\mathbf{X} \\in \\mathbb{R}^{B \\times L \\times C}$을 원래의 공간 격자 크기인 $H_{grid} \\times W_{grid}$ 형태의 3D 특징 맵(Spatial Feature Map)으로 복원합니다. "
-        "($L = H_{grid} \\times W_{grid}$)",
-        "2. **컨볼루션 디코딩**: 복원된 2D 특징 맵을 DPT 디코더의 다단계 합성곱(Convolution) 레이어에 통과시킵니다. "
+        "1. **4-level feature 추출**: 이미지 엔코더의 서로 다른 4개 layer에서 2D patch feature map과 각 layer의 실제 CLS token을 추출합니다. 12-block ViT는 `[2,5,8,11]`, 23-block PE-Lang은 `[5,11,17,22]`를 고정 사용합니다. CLS가 없는 SigLIP은 DPT `ignore` readout을 사용합니다.",
+        "2. **Reassemble·fusion 디코딩**: TIPSv2 DPT의 reassemble block이 네 feature를 서로 다른 해상도로 변환하고 bottom-up residual fusion을 수행합니다. "
         "이 과정에서 각 패치 토큰의 주변부 이웃 정보가 합성곱 필터를 통해 혼합 및 스무딩(Smoothing)됩니다.",
         "3. **확률 맵 출력**: 디코더의 최종 레이어인 $1 \\times 1$ Conv를 통해 패치 그리드의 각 격자 좌표별로 병변 확률 로짓을 직접 예측하고, Sigmoid 함수를 거쳐 최종 세그멘테이션 맵을 완성합니다.",
         "",

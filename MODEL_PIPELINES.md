@@ -245,9 +245,10 @@ MIL head의 최종 patch feature \([B,N,512]\)를 \([B\!\times\!N,512]\)로 flat
 ```mermaid
 flowchart LR
     I["입력 이미지"] --> FE["Frozen pretrained backbone"]
-    FE --> PT["Cached patch tokens"]
+    FE --> PT["Cached final patch tokens"]
+    FE --> MS["4 normalized intermediate layers + actual CLS tokens"]
     PT --> PS["PatchSeg: MLP per token"]
-    PT --> DP["DPT-style segmentation decoder"]
+    MS --> DP["TIPSv2 DPT reassemble + fusion decoder"]
     PS --> PM["Patch-grid mask logits"]
     DP --> PX["Input-resolution pixel logits"]
     GT["Dense ground-truth mask"] --> L["BCE + Dice"]
@@ -258,7 +259,7 @@ flowchart LR
 Upperbound는 image label만 사용하는 ABMIL/TransMIL과 달리 dense mask를 학습 target으로 사용한다. 따라서 같은 head factor로 합쳐 비교하면 안 되며, 약지도 localization의 성능 상한 참고선으로 사용한다.
 
 - `PatchSeg`: 각 patch token에 `Linear → GELU → Linear(1)`을 적용해 patch-grid mask를 예측한다.
-- `DPT`: TIPSv2 repository의 `SegmentationDecoder`를 사용한다. 현재 adapter는 단일 최종 feature map과 mean-derived CLS token을 4개 intermediate level로 복제해 decoder에 제공한다. 따라서 decoder module은 공식 TIPSv2 구현이지만, true multi-stage backbone feature pyramid을 넣는 full official DPT pipeline과는 다르다.
+- `DPT`: TIPSv2 repository의 `SegmentationDecoder`를 사용한다. Backbone의 서로 다른 4개 normalized intermediate layer와 각 layer의 실제 CLS token을 캐시한다. 12-block ViT는 공식 ViT-B 설정 `[2,5,8,11]`, 23-block PE-Lang은 `[5,11,17,22]`를 고정 사용한다. CLS token이 없는 SigLIP은 가짜 token을 만들지 않고 공식 decoder의 `readout_type="ignore"`를 사용한다. 나머지 backbone은 `project` readout으로 실제 CLS를 합친다. Decoder의 reassemble channel은 embedding dimension에 맞춰 `(D/8,D/4,D/2,D)`로 설정하며, 네 scale을 bottom-up fusion한 뒤 입력 해상도 pixel logits를 생성한다.
 
 \[
 \mathcal{L}_{upper} = \mathcal{L}_{BCE}(M, M^*) + \mathcal{L}_{Dice}(M, M^*)

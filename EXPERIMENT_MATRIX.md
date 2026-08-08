@@ -9,6 +9,13 @@ The comparison is hierarchical because the head definitions are nested inside th
 | `lora4`, `lora8` | image labels | LoRA adapters | ABMIL, TransMIL | 3: 42, 24, 12 |
 | `upperbound` | dense masks | frozen feature encoder | patchseg, DPT | 3: 42, 24, 12 |
 
+DPT uses four normalized backbone intermediates and their actual CLS tokens. The
+fixed layer taps are `[2,5,8,11]` for 12-block ViTs and `[5,11,17,22]` for the
+23-block PE-Lang encoder; they are not tuned per dataset or seed. Backbones with a
+CLS token use the DPT `project` readout. SigLIP has no CLS token and therefore uses
+the decoder's `ignore` readout without fabricating one. PatchSeg continues to use
+only the final patch-token grid.
+
 Primary endpoint: positive-sample test pixel IoU at the pixel threshold selected on validation.
 
 All rows use the same stratified 60/20/20 train/validation/test membership generated

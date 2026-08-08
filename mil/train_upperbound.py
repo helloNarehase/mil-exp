@@ -14,8 +14,13 @@ from torch.utils.data import DataLoader
 from .data import DEFAULT_SPLIT_SEED, FeatureDataset
 from .encoders import available_encoders
 from .metrics import best_threshold, threshold_iou
-from .models import build_seg_head
-from .train import _collate_features, extract_or_load_features
+from .models import DPT_IMPLEMENTATION_VERSION, build_seg_head
+from .train import (
+    DPT_FEATURE_CACHE_VERSION,
+    _collate_features,
+    extract_or_load_dpt_features,
+    extract_or_load_features,
+)
 from .utils import auto_device, ensure_dir, merge_json_results, project_root, seed_everything
 
 
@@ -43,6 +48,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--dice-weight", type=float, default=1.0)
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--force-cache", action="store_true")
+    parser.add_argument("--cache-only", action="store_true", help="Prepare DPT intermediate caches and exit.")
     parser.add_argument("--scheduler", type=str, default="cosine", choices=["none", "cosine", "step"])
     parser.add_argument(
         "--thresholds",
@@ -97,6 +103,17 @@ def target_mask(batch: dict[str, object], key: str) -> torch.Tensor:
     return batch[key]
 
 
+def forward_segmentation_model(
+    model: nn.Module,
+    batch: dict[str, object],
+    device: torch.device,
+) -> dict[str, torch.Tensor]:
+    features = batch["features"].to(device)
+    if "class_tokens" in batch:
+        return model(features, batch["class_tokens"].to(device))
+    return model(features)
+
+
 def train_one_epoch(
     model: nn.Module,
     loader: DataLoader,
@@ -111,10 +128,9 @@ def train_one_epoch(
     total_acc = 0.0
     total = 0
     for batch in loader:
-        features = batch["features"].to(device)
         masks = target_mask(batch, target_key).to(device)
         optimizer.zero_grad(set_to_none=True)
-        output = model(features)
+        output = forward_segmentation_model(model, batch, device)
         logits = output["seg_logits"]
         loss = segmentation_loss(logits, masks, bce_weight=bce_weight, dice_weight=dice_weight)
         loss.backward()
@@ -145,9 +161,8 @@ def evaluate(
     all_labels: list[torch.Tensor] = []
     all_pixel_masks: list[torch.Tensor] = []
     for batch in loader:
-        features = batch["features"].to(device)
         masks = target_mask(batch, target_key).to(device)
-        output = model(features)
+        output = forward_segmentation_model(model, batch, device)
         logits = output["seg_logits"]
         loss = segmentation_loss(logits, masks, bce_weight=bce_weight, dice_weight=dice_weight)
         batch_size = masks.shape[0]
@@ -231,7 +246,13 @@ def run_experiment(
     target_key = target_key_for_head(head_name)
     mask_size = tuple(cache.get("mask_size", cache["grid_size"]))
     output_size = mask_size if head_name == "dpt" else grid_size
-    model = build_seg_head(head_name, input_dim=int(cache["feature_dim"]), grid_size=grid_size, output_size=output_size).to(device)
+    model = build_seg_head(
+        head_name,
+        input_dim=int(cache["feature_dim"]),
+        grid_size=grid_size,
+        output_size=output_size,
+        dpt_readout_type=str(cache.get("dpt_readout_type", "project")),
+    ).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
 
     scheduler = None
@@ -305,6 +326,10 @@ def run_experiment(
         "val_size": len(val_dataset),
         "test_size": len(test_dataset),
         "feature_dim": int(cache["feature_dim"]),
+        "dpt_implementation_version": DPT_IMPLEMENTATION_VERSION if head_name == "dpt" else None,
+        "dpt_feature_cache_version": cache.get("dpt_feature_cache_version") if head_name == "dpt" else None,
+        "dpt_intermediate_layers": cache.get("dpt_intermediate_layers") if head_name == "dpt" else None,
+        "dpt_readout_type": cache.get("dpt_readout_type") if head_name == "dpt" else None,
         "best_val": val_metrics,
         "test": test_metrics,
         "history": history,
@@ -336,16 +361,32 @@ def main() -> None:
         flush=True,
     )
 
-    results: list[dict[str, Any]] = []
     feature_loader_args = feature_args(args)
+    if args.cache_only:
+        if "dpt" not in args.heads:
+            raise ValueError("--cache-only currently prepares DPT caches and requires --heads dpt.")
+        for encoder_name in args.encoders:
+            cache = extract_or_load_dpt_features(encoder_name, feature_loader_args, device)
+            print(
+                f"dpt_features={encoder_name} samples={len(cache['file_names'])} "
+                f"layers={cache['dpt_intermediate_layers']} grid={tuple(cache['grid_size'])} "
+                f"version={DPT_FEATURE_CACHE_VERSION}",
+                flush=True,
+            )
+        return
+
+    results: list[dict[str, Any]] = []
     for encoder_name in args.encoders:
-        cache = extract_or_load_features(encoder_name, feature_loader_args, device)
-        print(
-            f"features={encoder_name} samples={len(cache['file_names'])} "
-            f"grid={tuple(cache['grid_size'])} split_source={cache['split_source']}",
-            flush=True,
-        )
         for head_name in args.heads:
+            if head_name == "dpt":
+                cache = extract_or_load_dpt_features(encoder_name, feature_loader_args, device)
+            else:
+                cache = extract_or_load_features(encoder_name, feature_loader_args, device)
+            print(
+                f"features={encoder_name} head={head_name} samples={len(cache['file_names'])} "
+                f"grid={tuple(cache['grid_size'])} split_source={cache['split_source']}",
+                flush=True,
+            )
             results.append(run_experiment(encoder_name, head_name, cache, args, device))
 
     summary_path = args.output_dir / "summary.json"

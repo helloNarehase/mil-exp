@@ -67,7 +67,12 @@ class draws, CE/InfoNCE losses, and NCE activation
 fraction are stored in each run's metrics.
 
 `run_exp.sh` queries `nvidia-smi` and dynamically dispatches jobs to every visible
-GPU. Frozen feature/cache jobs finish first; then LoRA and upper-bound jobs share
+GPU. Frozen feature/cache jobs also prepare a versioned DPT cache containing four
+normalized ViT intermediate layers and their actual CLS tokens. The official TIPSv2
+DPT reassemble/fusion decoder consumes these four distinct feature levels; 12-block
+ViTs use fixed taps `[2,5,8,11]` and the 23-block PE-Lang uses `[5,11,17,22]`.
+SigLIP has no CLS token, so it uses DPT's `ignore` readout instead of a fabricated
+token. Cache jobs finish first; then LoRA and upper-bound jobs share
 the GPU pool. High-memory TIPSv2/PE-Lang LoRA jobs and the PE-Lang feature cache
 require a GPU with at least 40 GB and are therefore routed to RTX 6000 Ada devices, while an RTX 3090 continues
 with lower-memory jobs. Faster GPUs receive the next compatible job whenever they

@@ -24,7 +24,7 @@ from .data import (
 )
 from .encoders import requested_encoder_specs
 from .metrics import best_threshold, threshold_iou
-from .models import build_head, build_seg_head
+from .models import DPT_IMPLEMENTATION_VERSION, build_head, build_seg_head
 from .train import _collate_features, ensure_pixel_masks_in_cache
 from .train_finetune import configure_model, grid_size_for_encoder, load_trainable_state_dict
 from .train_upperbound import segmentation_loss
@@ -227,12 +227,22 @@ def find_feature_cache(root: Path, summary_path: Path, row: dict[str, Any]) -> P
     image_size = int(row["img_size"])
     name = f"{encoder}_img{image_size}_split{split_seed}.pt"
     legacy_name = f"{encoder}_img{image_size}_seed{seed}.pt"
-    candidates = [
+    candidates = []
+    dpt_cache_version = row.get("dpt_feature_cache_version")
+    if row.get("model") == "dpt" and dpt_cache_version:
+        dpt_name = f"{encoder}_img{image_size}_split{split_seed}_{dpt_cache_version}.pt"
+        candidates.extend(
+            [
+                summary_path.parent / "dpt_features" / dpt_name,
+                root / "outputs" / "dpt_features" / dpt_name,
+            ]
+        )
+    candidates.extend([
         summary_path.parent / "features" / name,
         root / "outputs" / "features" / name,
         summary_path.parent / "features" / legacy_name,
         root / "outputs" / "features" / legacy_name,
-    ]
+    ])
     if "upperbound_seed" in summary_path.parent.name:
         candidates.append(root / "outputs_multiseed" / f"frozen_seed{seed}" / "features" / legacy_name)
     for candidate in candidates:
@@ -403,7 +413,10 @@ def evaluate_seg_features(
     for batch in loader:
         features = batch["features"].to(device)
         pixel_masks = batch["pixel_mask"].to(device)
-        output = model(features)
+        if "class_tokens" in batch:
+            output = model(features, batch["class_tokens"].to(device))
+        else:
+            output = model(features)
         logits = output["seg_logits"]
         resized_logits = resize_heatmaps(logits.detach(), tuple(int(value) for value in pixel_masks.shape[-2:])).to(device)
         loss = segmentation_loss(resized_logits, pixel_masks, bce_weight=1.0, dice_weight=1.0)
@@ -435,13 +448,24 @@ def build_legacy_or_current_seg_head(row: dict[str, Any], cache: dict[str, Any],
     grid_size = tuple(cache["grid_size"])
     input_dim = int(cache["feature_dim"])
     head_name = row["model"]
-    if head_name == "dpt" and any(key.startswith("decoder.") for key in state):
+    if head_name == "dpt" and row.get("dpt_implementation_version") != DPT_IMPLEMENTATION_VERSION:
+        raise RuntimeError(
+            "This DPT checkpoint predates the four-intermediate implementation and is intentionally invalidated. "
+            "Rerun the upper-bound experiment."
+        )
+    if head_name == "dpt" and any(key.startswith("token_proj.") for key in state):
         model = LegacyDPTSegHead(input_dim=input_dim, grid_size=grid_size)
     else:
         output_size = tuple(cache.get("mask_size", [int(row["img_size"]), int(row["img_size"])]))
         if head_name == "patchseg":
             output_size = grid_size
-        model = build_seg_head(head_name, input_dim=input_dim, grid_size=grid_size, output_size=output_size)
+        model = build_seg_head(
+            head_name,
+            input_dim=input_dim,
+            grid_size=grid_size,
+            output_size=output_size,
+            dpt_readout_type=str(cache.get("dpt_readout_type", "project")),
+        )
     model.load_state_dict(state, strict=True)
     return model
 

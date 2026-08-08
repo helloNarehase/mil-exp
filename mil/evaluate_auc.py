@@ -48,7 +48,7 @@ class LegacyDPTSegHead(nn.Module):
 
 
 def build_legacy_or_current_seg_head_fixed(row: dict[str, Any], cache: dict[str, Any], checkpoint: Path) -> nn.Module:
-    from mil.models import build_seg_head
+    from mil.models import DPT_IMPLEMENTATION_VERSION, build_seg_head
     state = torch.load(checkpoint, map_location="cpu", weights_only=True)
     if state is None:
         raise RuntimeError(f"Checkpoint is empty: {checkpoint}")
@@ -56,10 +56,21 @@ def build_legacy_or_current_seg_head_fixed(row: dict[str, Any], cache: dict[str,
     input_dim = int(cache["feature_dim"])
     head_name = row["model"]
 
+    if head_name == "dpt" and row.get("dpt_implementation_version") != DPT_IMPLEMENTATION_VERSION:
+        raise RuntimeError(
+            "This DPT checkpoint predates the four-intermediate implementation and is intentionally invalidated. "
+            "Rerun the upper-bound experiment."
+        )
+
     if head_name == "dpt" and any(key.startswith("decoder.dpt") for key in state):
-        # Current / New DPT head
         output_size = tuple(cache.get("mask_size", [int(row["img_size"]), int(row["img_size"])]))
-        model = build_seg_head(head_name, input_dim=input_dim, grid_size=grid_size, output_size=output_size)
+        model = build_seg_head(
+            head_name,
+            input_dim=input_dim,
+            grid_size=grid_size,
+            output_size=output_size,
+            dpt_readout_type=str(cache.get("dpt_readout_type", "project")),
+        )
     elif head_name == "dpt" and any(key.startswith("decoder.") for key in state):
         # Legacy DPT head
         model = LegacyDPTSegHead(input_dim=input_dim, grid_size=grid_size)
@@ -277,7 +288,10 @@ def evaluate_seg_features_auc(
     for batch in loader:
         features = batch["features"].to(device)
         pixel_masks = batch["pixel_mask"].to(device)
-        output = model(features)
+        if "class_tokens" in batch:
+            output = model(features, batch["class_tokens"].to(device))
+        else:
+            output = model(features)
         logits = output["seg_logits"]
 
         probs = torch.sigmoid(logits).detach()
@@ -568,6 +582,19 @@ def discover_runs_from_dirs(root: Path) -> list[dict[str, Any]]:
                 checkpoint = run_dir / "best_seg_head.pt"
                 if checkpoint.exists():
                     img_size = specs[encoder].image_size if encoder in specs else 256
+                    row_metadata: dict[str, Any] = {}
+                    metrics_path = run_dir / "metrics.json"
+                    if metrics_path.exists():
+                        metrics = json.loads(metrics_path.read_text(encoding="utf-8"))
+                        for key in (
+                            "split_seed",
+                            "dpt_implementation_version",
+                            "dpt_feature_cache_version",
+                            "dpt_intermediate_layers",
+                            "dpt_readout_type",
+                        ):
+                            if key in metrics:
+                                row_metadata[key] = metrics[key]
                     runs.append({
                         "summary_path": root / "outputs_upperbound" / "summary.json",
                         "row": {
@@ -575,6 +602,7 @@ def discover_runs_from_dirs(root: Path) -> list[dict[str, Any]]:
                             "model": model,
                             "seed": seed,
                             "img_size": img_size,
+                            **row_metadata,
                         },
                         "group": "upperbound",
                         "run_dir": run_dir,
