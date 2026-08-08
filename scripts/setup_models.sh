@@ -24,6 +24,8 @@ checkout_pinned_repo() {
   local url="$1"
   local target="$2"
   local commit="$3"
+  local runtime_path="$4"
+  local allowed_untracked="${5:-}"
   if [[ -d "$target/.git" ]]; then
     echo "Using existing repository: $target"
   elif [[ -e "$target" ]]; then
@@ -37,19 +39,34 @@ checkout_pinned_repo() {
   actual="$(git -C "$target" rev-parse HEAD)"
   if [[ "$actual" == "$commit" ]]; then
     echo "Verified repository commit: $commit"
-    return
+  else
+    if ! git -C "$target" cat-file -e "$commit^{commit}" 2>/dev/null; then
+      git -C "$target" fetch --depth 1 origin "$commit"
+    fi
+    if ! git -C "$target" checkout --detach --quiet "$commit"; then
+      echo "Cannot move $target from $actual to $commit without overwriting local changes." >&2
+      echo "Move or commit the conflicting changes, then rerun setup_models.sh." >&2
+      exit 2
+    fi
   fi
-  if [[ -n "$(git -C "$target" status --porcelain)" ]]; then
-    echo "Refusing to move dirty official repository from $actual to $commit: $target" >&2
-    exit 2
-  fi
-  if ! git -C "$target" cat-file -e "$commit^{commit}" 2>/dev/null; then
-    git -C "$target" fetch --depth 1 origin "$commit"
-  fi
-  git -C "$target" checkout --detach --quiet "$commit"
   actual="$(git -C "$target" rev-parse HEAD)"
   if [[ "$actual" != "$commit" ]]; then
     echo "Repository pin verification failed for $target: $actual" >&2
+    exit 2
+  fi
+  if ! git -C "$target" diff --quiet -- "$runtime_path" || \
+     ! git -C "$target" diff --cached --quiet -- "$runtime_path"; then
+    echo "Pinned repository has local modifications in runtime source '$runtime_path': $target" >&2
+    exit 2
+  fi
+  local untracked
+  untracked="$(git -C "$target" ls-files --others --exclude-standard -- "$runtime_path")"
+  if [[ -n "$allowed_untracked" ]]; then
+    untracked="$(printf '%s\n' "$untracked" | grep -vxF "$allowed_untracked" || true)"
+  fi
+  if [[ -n "$untracked" ]]; then
+    echo "Pinned repository has untracked runtime source files in '$runtime_path':" >&2
+    printf '%s\n' "$untracked" >&2
     exit 2
   fi
 }
@@ -79,12 +96,14 @@ require_command git
 require_command curl
 require_command sha256sum
 
-checkout_pinned_repo "https://github.com/facebookresearch/EUPE.git" "$EUPE_REPO" "$EUPE_COMMIT"
+checkout_pinned_repo "https://github.com/facebookresearch/EUPE.git" "$EUPE_REPO" "$EUPE_COMMIT" "."
 download_verified \
   "https://huggingface.co/facebook/EUPE-ViT-B/resolve/main/EUPE-ViT-B.pt" \
   "$EUPE_WEIGHTS" "$EUPE_SHA256"
 
-checkout_pinned_repo "https://github.com/google-deepmind/tips.git" "$TIPS_REPO" "$TIPS_COMMIT"
+checkout_pinned_repo \
+  "https://github.com/google-deepmind/tips.git" "$TIPS_REPO" "$TIPS_COMMIT" \
+  "pytorch" "pytorch/checkpoints/tips_v2_oss_b14_vision.npz"
 download_verified \
   "https://storage.googleapis.com/tips_data/v2_0/checkpoints/pytorch/tips_v2_oss_b14_vision.npz" \
   "$TIPS_WEIGHTS" "$TIPS_SHA256"
