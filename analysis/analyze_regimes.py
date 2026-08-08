@@ -15,7 +15,7 @@ FROZEN_PATTERN = re.compile(
     r"^(?P<backbone>.+)_(?P<head>abmil|transmil)_(?P<objective>none|nce|nce_balanced|lejepa)_seed(?P<seed>\d+)$"
 )
 UPPER_PATTERN = re.compile(
-    r"^(?P<backbone>.+)_(?P<head>dpt|patchseg)_seed(?P<seed>\d+)$"
+    r"^(?P<backbone>.+)_(?P<head>dpt|patchseg)_(?P<tuning>frozen|lora4|lora8)_seed(?P<seed>\d+)$"
 )
 LORA_PATTERN = re.compile(
     r"^(?P<backbone>.+)_(?P<head>abmil|transmil)_lora(?P<rank>4|8)_(?P<objective>none|nce|nce_balanced|lejepa)_seed(?P<seed>\d+)$"
@@ -39,6 +39,8 @@ def _load_metrics(path: Path) -> dict[str, Any]:
 
 
 def _packaged_regime(source_group: str, metrics: dict[str, Any]) -> str:
+    if source_group == "upperbound":
+        return f"upperbound-{metrics.get('tuning', 'frozen')}"
     if source_group != "finetune":
         return source_group
     tuning = str(metrics.get("tuning", "finetune"))
@@ -127,7 +129,7 @@ def load_runs(root: Path) -> list[dict[str, Any]]:
         row = match.groupdict()
         rows.append(
             {
-                "regime": "upperbound",
+                "regime": f"upperbound-{row['tuning']}",
                 "backbone": row["backbone"],
                 "head": row["head"],
                 "objective": "dense_mask",
@@ -286,8 +288,8 @@ def build_analysis(root: Path) -> dict[str, Any]:
         ("backbone", "head", "objective"),
     )
     upper_cells = grouped_summary(
-        [row for row in runs if row["regime"] == "upperbound"],
-        ("backbone", "head"),
+        [row for row in runs if row["regime"].startswith("upperbound-")],
+        ("regime", "backbone", "head"),
     )
     lora_cells = grouped_summary(
         [row for row in runs if row["regime"].startswith("lora")],
@@ -303,11 +305,11 @@ def build_analysis(root: Path) -> dict[str, Any]:
         "backbone_summary": grouped_summary(runs, ("regime", "backbone")),
         "head_summary": grouped_summary(runs, ("regime", "head")),
         "objective_summary": grouped_summary(
-            [row for row in runs if row["regime"] != "upperbound"],
+            [row for row in runs if not row["regime"].startswith("upperbound-")],
             ("regime", "objective"),
         ),
         "objective_head_summary": grouped_summary(
-            [row for row in runs if row["regime"] != "upperbound"],
+            [row for row in runs if not row["regime"].startswith("upperbound-")],
             ("regime", "head", "objective"),
         ),
         "frozen_cells": frozen_cells,

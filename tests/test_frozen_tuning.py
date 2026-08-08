@@ -5,28 +5,16 @@ import unittest
 import torch
 from torch import nn
 
-from mil.train_finetune import ImageMILModel
-
-
-class DummyHead(nn.Module):
-    def __init__(self) -> None:
-        super().__init__()
-        self.classifier = nn.Linear(4, 2)
-
-    def forward(self, features: torch.Tensor) -> dict[str, torch.Tensor]:
-        pooled = features.mean(dim=1)
-        return {
-            "logits": self.classifier(pooled),
-            "attention": torch.ones(features.shape[:2], device=features.device) / features.shape[1],
-            "feat": features,
-        }
+from mil.encoder_adapters import FrozenEncoder
+from mil.heads import ABMIL
+from mil.trainer import ExperimentModel
 
 
 class FrozenTuningTest(unittest.TestCase):
     def test_train_keeps_frozen_encoder_in_eval_mode(self) -> None:
         encoder = nn.Sequential(nn.Linear(4, 4), nn.Dropout(p=0.5))
         encoder.requires_grad_(False)
-        model = ImageMILModel(encoder, DummyHead(), freeze_encoder=True)
+        model = ExperimentModel(FrozenEncoder(encoder), ABMIL(input_dim=4, hidden_dim=4))
 
         model.train()
 
@@ -37,9 +25,9 @@ class FrozenTuningTest(unittest.TestCase):
     def test_backward_updates_only_head_graph(self) -> None:
         encoder = nn.Sequential(nn.Linear(4, 4), nn.ReLU())
         encoder.requires_grad_(False)
-        model = ImageMILModel(encoder, DummyHead(), freeze_encoder=True)
+        model = ExperimentModel(FrozenEncoder(encoder), ABMIL(input_dim=4, hidden_dim=4))
 
-        loss = model(torch.randn(3, 5, 4))["logits"].sum()
+        loss = model({"image": torch.randn(3, 5, 4)})["logits"].sum()
         loss.backward()
 
         self.assertTrue(all(parameter.grad is None for parameter in model.encoder.parameters()))

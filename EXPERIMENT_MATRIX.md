@@ -6,8 +6,9 @@ The comparison is hierarchical because the head definitions are nested inside th
 |---|---|---|---|---:|
 | `fz` | image labels | frozen, cached features | ABMIL, TransMIL | 3: 42, 24, 12 |
 | `online-frozen` (optional, default off) | image labels | frozen, online runner | ABMIL, TransMIL | 3: 42, 24, 12 |
-| `lora4`, `lora8` | image labels | LoRA adapters | ABMIL, TransMIL | 3: 42, 24, 12 |
-| `upperbound` | dense masks | frozen feature encoder | patchseg, DPT | 3: 42, 24, 12 |
+| `lora4`, `lora8` | image labels | LoRA adapters | ABMIL, TransMIL | 1: 42 |
+| `upperbound-frozen` | dense masks | frozen feature encoder | patchseg, DPT | 3: 42, 24, 12 |
+| `upperbound-lora4`, `upperbound-lora8` | dense masks | LoRA adapters | patchseg, DPT | 1: 42 |
 
 DPT uses four normalized backbone intermediates and their actual CLS tokens. The
 fixed layer taps are `[2,5,8,11]` for 12-block ViTs and `[5,11,17,22]` for the
@@ -21,6 +22,13 @@ Primary endpoint: positive-sample test pixel IoU at the pixel threshold selected
 All rows use the same stratified 60/20/20 train/validation/test membership generated
 once from split seed `1234`. The repeated seeds affect model initialization, training
 shuffle, augmentation, and optimization only; they never change validation or test membership.
+LoRA and UB-LoRA intentionally use only representative seed 42; this policy is
+declared in the corresponding shell scripts.
+
+Every epoch saves an adapter-only checkpoint. Frozen runs save the task head and
+auxiliary projector; LoRA runs additionally save only LoRA A/B parameters, never a
+copy of the pretrained base encoder. NCE and LeJEPA/SIGReg both use the same learned
+projection-head architecture, with objective-specific output handling.
 
 The training mini-batch and effective batch are both 8 in every regime. `nce` uses
 the standard seed-dependent random shuffle without replacement. `nce_balanced`

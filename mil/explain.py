@@ -10,6 +10,7 @@ import numpy as np
 import torch
 from PIL import Image
 
+from .checkpoints import best_adapter_checkpoint, load_adapter_checkpoint, load_adapter_state_dict
 from .data import DEFAULT_SPLIT_SEED, TileRecord, build_records, make_image_transform
 from .encoders import requested_encoder_specs
 from .metrics import binary_iou, minmax_normalize
@@ -197,7 +198,7 @@ def export_frozen_run(
     model_name = result["model"]
     run_key = f"frozen_{encoder}_{model_name}"
     run_src = args.frozen_dir / "runs" / f"{encoder}_{model_name}_seed{result['seed']}"
-    head_path = run_src / "best_head.pt"
+    head_path = best_adapter_checkpoint(run_src) if (run_src / "checkpoint_index.json").exists() else run_src / "best_head.pt"
     split_seed = int(result.get("split_seed", args.split_seed))
     cache_path = frozen_cache_path(args.frozen_dir, encoder, int(result["img_size"]), split_seed)
     run_out = ensure_dir(args.output_dir / "frozen" / f"{encoder}_{model_name}")
@@ -206,7 +207,9 @@ def export_frozen_run(
 
     cache = torch.load(cache_path, map_location="cpu", weights_only=False)
     head = build_head(model_name, input_dim=int(cache["feature_dim"])).to(device)
-    head.load_state_dict(torch.load(head_path, map_location="cpu", weights_only=False))
+    state = load_adapter_checkpoint(head_path)
+    state = {key: value for key, value in state.items() if not key.startswith(("auxiliary_projector.", "contrastive_projector."))}
+    load_adapter_state_dict(head, state)
     head.eval()
     file_to_index = {name: index for index, name in enumerate(cache["file_names"])}
     rows: list[dict[str, Any]] = []
@@ -242,14 +245,16 @@ def export_finetune_run(
     tuning = result["tuning"]
     run_key = f"finetune_{encoder}_{model_name}_{tuning}"
     run_src = args.finetune_dir / "runs" / f"{encoder}_{model_name}_{tuning}_seed{result['seed']}"
-    state_path = run_src / "best_trainable.pt"
+    state_path = best_adapter_checkpoint(run_src) if (run_src / "checkpoint_index.json").exists() else run_src / "best_trainable.pt"
     run_out = ensure_dir(args.output_dir / "finetune" / f"{encoder}_{model_name}_{tuning}")
     if not state_path.exists():
         return {"run": run_key, "status": "missing_trainable_checkpoint", "path": str(run_out)}
 
     seed_everything(int(result["seed"]))
     model, _ = configure_model(encoder, model_name, tuning, device)
-    load_trainable_state_dict(model, torch.load(state_path, map_location="cpu", weights_only=False))
+    state = load_adapter_checkpoint(state_path)
+    state = {key: value for key, value in state.items() if not key.startswith(("auxiliary_projector.", "contrastive_projector."))}
+    load_trainable_state_dict(model, state)
     model.eval()
     spec = requested_encoder_specs()[encoder]
     transform = make_image_transform(spec.image_size, spec.mean, spec.std)

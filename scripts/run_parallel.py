@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import re
 import subprocess
@@ -40,8 +41,8 @@ class Job:
     def environment(self) -> dict[str, str]:
         values = {"BACKBONES": self.backbone}
         seed_text = " ".join(map(str, self.seeds))
-        if self.regime == "lora":
-            values["LORA_SEEDS"] = seed_text
+        if self.regime in {"lora", "upperbound-lora"}:
+            values["LORA_SEED"] = seed_text
         else:
             values["SEEDS"] = seed_text
         return values
@@ -63,6 +64,7 @@ def online_frozen_enabled() -> bool:
 def build_jobs(
     backbones: tuple[str, ...],
     seeds: tuple[int, ...],
+    lora_seed: int,
     include_online_frozen: bool = False,
 ) -> tuple[list[Job], list[Job]]:
     cache_jobs = [
@@ -77,12 +79,16 @@ def build_jobs(
         for backbone in backbones
     ]
     training_jobs: list[Job] = []
+    for backbone in backbones:
+        minimum_memory = 40_000 if backbone in HIGH_MEMORY_LORA_BACKBONES else 0
+        training_jobs.append(
+            Job("training", "lora", backbone, (lora_seed,), "run_lora.sh", minimum_memory)
+        )
+        training_jobs.append(
+            Job("training", "upperbound-lora", backbone, (lora_seed,), "run_upperbound_lora.sh", minimum_memory)
+        )
     for seed in seeds:
         for backbone in backbones:
-            minimum_memory = 40_000 if backbone in HIGH_MEMORY_LORA_BACKBONES else 0
-            training_jobs.append(
-                Job("training", "lora", backbone, (seed,), "run_lora.sh", minimum_memory)
-            )
             training_jobs.append(
                 Job("training", "upperbound", backbone, (seed,), "run_upperbound.sh")
             )
@@ -93,9 +99,9 @@ def build_jobs(
     training_jobs.sort(
         key=lambda job: (
             -job.minimum_memory_mb,
-            0 if job.regime == "lora" else 1,
+            0 if job.regime in {"lora", "upperbound-lora"} else 1,
             backbones.index(job.backbone),
-            seeds.index(job.seeds[0]),
+            seeds.index(job.seeds[0]) if job.seeds[0] in seeds else -1,
         )
     )
     return cache_jobs, training_jobs
@@ -138,6 +144,18 @@ def _compatible(job: Job, gpu: GPU) -> bool:
     return gpu.memory_mb >= job.minimum_memory_mb
 
 
+def assigned_gpu(job: Job, gpus: list[GPU]) -> GPU:
+    """Map a job to one compatible worker independently of completion timing."""
+    compatible = sorted(
+        (gpu for gpu in gpus if _compatible(job, gpu)),
+        key=lambda gpu: gpu.index,
+    )
+    if not compatible:
+        raise RuntimeError(f"No compatible worker for {job.slug}.")
+    digest = hashlib.sha256(job.slug.encode("utf-8")).digest()
+    return compatible[int.from_bytes(digest[:8], "big") % len(compatible)]
+
+
 def _log_contains_oom(path: Path) -> bool:
     with path.open("rb") as handle:
         handle.seek(0, os.SEEK_END)
@@ -170,7 +188,11 @@ def run_phase(phase: str, jobs: list[Job], gpus: list[GPU], log_dir: Path) -> No
             free_gpus = [gpu for gpu in gpus if gpu.index not in running]
             for gpu in free_gpus:
                 job_index = next(
-                    (index for index, job in enumerate(pending) if _compatible(job, gpu)),
+                    (
+                        index
+                        for index, job in enumerate(pending)
+                        if assigned_gpu(job, gpus).index == gpu.index
+                    ),
                     None,
                 )
                 if job_index is None:
@@ -252,9 +274,12 @@ def main() -> None:
 
     backbones = _tokens("BACKBONES", DEFAULT_BACKBONES)
     seeds = _seed_tokens("SEEDS", DEFAULT_SEEDS)
+    if "LORA_SEED" not in os.environ:
+        raise RuntimeError("LORA_SEED must be set by run_exp.sh for the one-seed LoRA policy.")
+    lora_seed = int(os.environ["LORA_SEED"])
     include_online = online_frozen_enabled()
     gpus = detect_gpus()
-    cache_jobs, training_jobs = build_jobs(backbones, seeds, include_online)
+    cache_jobs, training_jobs = build_jobs(backbones, seeds, lora_seed, include_online)
 
     print("Detected workers:", flush=True)
     for gpu in gpus:

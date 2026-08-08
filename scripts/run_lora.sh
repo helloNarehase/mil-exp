@@ -4,8 +4,12 @@ source "$(dirname "$0")/_common.sh"
 
 OUTPUT_DIR="${FINETUNE_OUTPUT_DIR:-$EXPERIMENT_ROOT/outputs_finetune}"
 
-for seed in ${LORA_SEEDS}; do
-  "$EXPERIMENT_PYTHON" -m mil.train_finetune \
+# LoRA experiments intentionally use one representative seed to control cost.
+# Override at launch with LORA_SEED=<seed>; this is not a shared default setting.
+LORA_SEED="${LORA_SEED:-42}"
+
+for seed in "$LORA_SEED"; do
+  run_experiment_python "$seed" -m mil.train_finetune \
     --data-root "$DATA_ROOT" \
     --output-dir "$OUTPUT_DIR" \
     --encoders "${BACKBONE_ARGS[@]}" \
@@ -22,7 +26,7 @@ for seed in ${LORA_SEEDS}; do
     --info-nce-negative-tokens "$INFO_NCE_NEGATIVE_TOKENS" \
     --info-nce-projection-dim "$INFO_NCE_PROJECTION_DIM" \
     --lejepa-num-slices "$LEJEPA_NUM_SLICES" \
-    --save-checkpoints \
+    --lejepa-tokens-per-bag "$LEJEPA_TOKENS_PER_BAG" \
     "${SKIP_COMPLETED_ARGS[@]}" \
     --split-seed "$SPLIT_SEED" \
     --seed "$seed"

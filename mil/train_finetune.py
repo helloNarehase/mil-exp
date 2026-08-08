@@ -10,6 +10,7 @@ import torch
 from torch import nn
 from torch.utils.data import DataLoader
 
+from .checkpoints import adapter_state_dict, load_adapter_state_dict
 from .data import (
     DEFAULT_SPLIT_SEED,
     AugmentationConfig,
@@ -17,41 +18,25 @@ from .data import (
     TileMILDataset,
     build_mask_by_image,
     build_records,
+    data_loader_generator,
+    seed_data_worker,
 )
-from .encoders import available_encoders, build_encoder, requested_encoder_specs
-from .lora import inject_lora, mark_lora_trainable, trainable_parameter_count
-from .metrics import best_threshold, threshold_iou
-from .models import build_head
-from .train import (
-    INFO_NCE_VERSION,
-    ContrastiveProjectionHead,
-    build_lejepa_loss,
-    info_nce_loss,
+from .encoders import available_encoders, requested_encoder_specs
+from .encoder_adapters import build_encoder_adapter
+from .lora import trainable_parameter_count
+from .heads import build_head
+from .projectors import INFO_NCE_VERSION, SIGREG_VERSION, Projector
+from .tasks import MILTask
+from .trainer import ExperimentModel, OptimizerConfig, Trainer
+from .utils import (
+    REPRODUCIBILITY_VERSION,
+    auto_device,
+    ensure_dir,
+    merge_json_results,
+    project_root,
+    reproducibility_metadata,
+    seed_everything,
 )
-from .utils import auto_device, ensure_dir, merge_json_results, project_root, seed_everything
-
-
-class ImageMILModel(nn.Module):
-    def __init__(self, encoder: nn.Module, head: nn.Module, freeze_encoder: bool = False) -> None:
-        super().__init__()
-        self.encoder = encoder
-        self.head = head
-        self.freeze_encoder = freeze_encoder
-
-    def train(self, mode: bool = True) -> ImageMILModel:
-        super().train(mode)
-        if self.freeze_encoder:
-            # A frozen backbone must also keep dropout/batch-normalization in eval mode.
-            self.encoder.eval()
-        return self
-
-    def forward(self, images: torch.Tensor) -> dict[str, torch.Tensor]:
-        if self.freeze_encoder:
-            with torch.no_grad():
-                features = self.encoder(images)
-        else:
-            features = self.encoder(images)
-        return self.head(features)
 
 
 def parse_args() -> argparse.Namespace:
@@ -90,7 +75,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--label-smoothing", type=float, default=0.2)
     parser.add_argument("--num-workers", type=int, default=0)
-    parser.add_argument("--save-checkpoints", action="store_true")
+    parser.add_argument("--save-checkpoints", action="store_true", help="Deprecated: adapter weights are saved for every epoch.")
     parser.add_argument("--skip-completed", action="store_true", help="Reuse completed run metrics instead of retraining.")
     parser.add_argument("--augment-train", action="store_true", help="Apply train-time rotation, flip, and color distortion.")
     parser.add_argument("--augment-color-jitter-strength", type=float, default=0.2)
@@ -116,6 +101,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--info-nce-negative-tokens", type=int, default=128)
     parser.add_argument("--info-nce-projection-dim", type=int, default=128)
     parser.add_argument("--lejepa-num-slices", type=int, default=128, help="Number of random slices for LeJEPA/SIGReg.")
+    parser.add_argument("--lejepa-tokens-per-bag", type=int, default=128, help="Fixed patch-token budget per bag for LeJEPA/SIGReg.")
     parser.add_argument("--lejepa-t-max", type=float, default=3.0, help="Maximum integration point for LeJEPA/SIGReg.")
     parser.add_argument("--lejepa-n-points", type=int, default=17, help="Odd number of integration points for LeJEPA/SIGReg.")
     parser.add_argument(
@@ -149,6 +135,8 @@ def parse_args() -> argparse.Namespace:
         parser.error("--info-nce-projection-dim must be >= 1 when NCE is enabled.")
     if "lejepa" in args.objectives and args.objective_weight > 0.0 and args.lejepa_num_slices <= 0:
         parser.error("--lejepa-num-slices must be > 0 when LeJEPA is enabled.")
+    if "lejepa" in args.objectives and args.objective_weight > 0.0 and args.lejepa_tokens_per_bag <= 0:
+        parser.error("--lejepa-tokens-per-bag must be > 0 when LeJEPA is enabled.")
     if "lejepa" in args.objectives and args.objective_weight > 0.0 and args.lejepa_t_max <= 0.0:
         parser.error("--lejepa-t-max must be > 0 when LeJEPA is enabled.")
     if "lejepa" in args.objectives and args.objective_weight > 0.0 and args.lejepa_n_points % 2 != 1:
@@ -221,13 +209,14 @@ def build_loaders(
         )
         for split in ("train", "val", "test")
     }
-    generator = torch.Generator().manual_seed(args.seed)
+    generator = data_loader_generator(args.seed, 0)
     train_loader = DataLoader(
         datasets["train"],
         batch_size=batch_size,
         shuffle=True,
         generator=generator,
         num_workers=args.num_workers,
+        worker_init_fn=seed_data_worker,
         collate_fn=_collate_images,
     )
     val_loader = DataLoader(
@@ -235,6 +224,8 @@ def build_loaders(
         batch_size=batch_size,
         shuffle=False,
         num_workers=args.num_workers,
+        worker_init_fn=seed_data_worker,
+        generator=data_loader_generator(args.seed, 1),
         collate_fn=_collate_images,
     )
     test_loader = DataLoader(
@@ -242,6 +233,8 @@ def build_loaders(
         batch_size=batch_size,
         shuffle=False,
         num_workers=args.num_workers,
+        worker_init_fn=seed_data_worker,
+        generator=data_loader_generator(args.seed, 2),
         collate_fn=_collate_images,
     )
     metadata = {
@@ -261,22 +254,25 @@ def build_loaders(
 
 
 def configure_model(encoder_name: str, model_name: str, tuning: str, device: torch.device) -> tuple[nn.Module, dict[str, Any]]:
-    full_tune = tuning == "full"
-    encoder, spec = build_encoder(encoder_name, frozen=not full_tune)
-    lora_rank: int | None = None
-    replaced = 0
-    if tuning.startswith("lora"):
-        lora_rank = int(tuning.replace("lora", ""))
-        replaced = inject_lora(encoder.model, rank=lora_rank, alpha=lora_rank)
-        mark_lora_trainable(encoder.model)
+    encoder = build_encoder_adapter(encoder_name, tuning)
+    if encoder.spec is None:
+        raise RuntimeError("Online encoder strategy is missing its encoder specification.")
+    spec = encoder.spec
     head = build_head(model_name, input_dim=spec.feature_dim)
-    model = ImageMILModel(encoder, head, freeze_encoder=tuning == "frozen").to(device)
+    model = ExperimentModel(encoder, head).to(device)
+    return model, model_metadata(model, tuning)
+
+
+def model_metadata(model: ExperimentModel, tuning: str) -> dict[str, Any]:
+    if model.encoder.spec is None:
+        raise RuntimeError("Online encoder strategy is missing its encoder specification.")
+    spec = model.encoder.spec
     encoder_trainable, encoder_total = trainable_parameter_count(model.encoder)
     head_trainable, head_total = trainable_parameter_count(model.head)
     trainable, total = trainable_parameter_count(model)
     if tuning == "frozen" and encoder_trainable != 0:
         raise RuntimeError(f"Frozen encoder unexpectedly has {encoder_trainable} trainable parameters.")
-    return model, {
+    return {
         "encoder_source": spec.source,
         "model_id": spec.model_id,
         "backbone_finetuned": tuning != "frozen",
@@ -284,178 +280,21 @@ def configure_model(encoder_name: str, model_name: str, tuning: str, device: tor
         "encoder_total_params": encoder_total,
         "head_trainable_params": head_trainable,
         "head_total_params": head_total,
-        "lora_rank": lora_rank,
-        "lora_linear_layers": replaced,
+        "lora_rank": encoder.metadata()["lora_rank"],
+        "lora_linear_layers": encoder.metadata()["lora_linear_layers"],
         "trainable_params": trainable,
         "total_params": total,
     }
 
 
-def optimizer_for(model: nn.Module, tuning: str, args: argparse.Namespace) -> torch.optim.Optimizer:
-    head_params = [
-        parameter
-        for name, parameter in model.named_parameters()
-        if not name.startswith("encoder.") and parameter.requires_grad
-    ]
-    encoder_params = [parameter for parameter in model.encoder.parameters() if parameter.requires_grad]
-    groups: list[dict[str, object]] = []
-    if encoder_params:
-        groups.append({"params": encoder_params, "lr": args.encoder_lr if tuning == "full" else args.lora_lr})
-    if head_params:
-        groups.append({"params": head_params, "lr": args.head_lr})
-    return torch.optim.AdamW(groups, weight_decay=args.weight_decay)
-
-
-def train_one_epoch(
-    model: nn.Module,
-    loader: DataLoader,
-    optimizer: torch.optim.Optimizer,
-    criterion: nn.Module,
-    device: torch.device,
-    objective: str = "none",
-    objective_weight: float = 0.0,
-    info_nce_temp: float = 0.07,
-    info_nce_top_k_percent: float = 0.1,
-    info_nce_negative_tokens: int = 128,
-    info_nce_projector: nn.Module | None = None,
-    lejepa_loss_fn: nn.Module | None = None,
-    grad_accum_steps: int = 1,
-) -> dict[str, float]:
-    model.train()
-    total_loss = 0.0
-    total_correct = 0
-    total = 0
-    total_ce_loss = 0.0
-    total_nce_loss = 0.0
-    nce_active_batches = 0
-    optimizer.zero_grad(set_to_none=True)
-    num_batches = len(loader)
-    for batch_index, batch in enumerate(loader, start=1):
-        images = batch["image"].to(device)
-        labels = batch["label"].to(device)
-        output = model(images)
-        ce_loss = criterion(output["logits"], labels)
-        loss = ce_loss
-        nce_loss = images.new_zeros(())
-        if objective.startswith("nce") and objective_weight > 0.0:
-            if info_nce_projector is None:
-                raise RuntimeError("InfoNCE objective selected without a projection head.")
-            nce_loss = info_nce_loss(
-                output["feat"],
-                output["attention"],
-                labels,
-                temperature=info_nce_temp,
-                top_k_percent=info_nce_top_k_percent,
-                projector=info_nce_projector,
-                negative_tokens=info_nce_negative_tokens,
-            )
-            nce_active_batches += int((labels == 0).any() and (labels == 1).any())
-            loss = loss + objective_weight * nce_loss
-        elif objective == "lejepa" and objective_weight > 0.0:
-            if lejepa_loss_fn is None:
-                raise RuntimeError("LeJEPA objective selected but no LeJEPA loss function was configured.")
-            embeddings = output["feat"].flatten(0, 1).float()
-            loss = loss + objective_weight * lejepa_loss_fn(embeddings)
-        window_start = ((batch_index - 1) // grad_accum_steps) * grad_accum_steps
-        window_size = min(grad_accum_steps, num_batches - window_start)
-        (loss / window_size).backward()
-        if batch_index % grad_accum_steps == 0 or batch_index == num_batches:
-            optimizer.step()
-            optimizer.zero_grad(set_to_none=True)
-        total_loss += float(loss.detach().cpu()) * labels.numel()
-        total_ce_loss += float(ce_loss.detach().cpu()) * labels.numel()
-        total_nce_loss += float(nce_loss.detach().cpu()) * labels.numel()
-        total_correct += int((output["logits"].argmax(dim=1) == labels).sum().detach().cpu())
-        total += labels.numel()
-    return {
-        "loss": total_loss / total,
-        "ce_loss": total_ce_loss / total,
-        "nce_loss": total_nce_loss / total,
-        "nce_active_fraction": nce_active_batches / num_batches if objective.startswith("nce") else 0.0,
-        "acc": total_correct / total,
-    }
-
-
-@torch.inference_mode()
-def evaluate(
-    model: nn.Module,
-    loader: DataLoader,
-    criterion: nn.Module,
-    device: torch.device,
-    grid_size: tuple[int, int],
-    thresholds: list[float],
-) -> dict[str, float]:
-    model.eval()
-    total_loss = 0.0
-    total_correct = 0
-    total = 0
-    all_attention: list[torch.Tensor] = []
-    all_masks: list[torch.Tensor] = []
-    all_labels: list[torch.Tensor] = []
-    all_pixel_masks: list[torch.Tensor] = []
-    for batch in loader:
-        images = batch["image"].to(device)
-        labels = batch["label"].to(device)
-        output = model(images)
-        loss = criterion(output["logits"], labels)
-        total_loss += float(loss.detach().cpu()) * labels.numel()
-        total_correct += int((output["logits"].argmax(dim=1) == labels).sum().detach().cpu())
-        total += labels.numel()
-        all_attention.append(output["attention"].detach().cpu().reshape(-1, *grid_size))
-        all_masks.append(batch["mask"].detach().cpu())
-        all_labels.append(batch["label"].detach().cpu())
-        if "pixel_mask" in batch:
-            all_pixel_masks.append(batch["pixel_mask"].detach().cpu())
-    metrics = {"loss": total_loss / total, "acc": total_correct / total}
-    metrics.update(
-        threshold_iou(
-            torch.cat(all_attention, dim=0),
-            torch.cat(all_masks, dim=0),
-            torch.cat(all_labels, dim=0),
-            thresholds,
-        )
-    )
-    threshold, iou = best_threshold(metrics, prefix="iou_pos")
-    metrics["best_threshold"] = threshold
-    metrics["best_iou_pos"] = iou
-
-    if all_pixel_masks:
-        import torch.nn.functional as F
-        attention = torch.cat(all_attention, dim=0)
-        pixel_masks = torch.cat(all_pixel_masks, dim=0)
-        attn_4d = attention.unsqueeze(1)
-        upscaled_attn = F.interpolate(
-            attn_4d,
-            size=pixel_masks.shape[1:],
-            mode="bilinear",
-            align_corners=False
-        ).squeeze(1)
-        pixel_metrics = threshold_iou(
-            upscaled_attn,
-            pixel_masks,
-            torch.cat(all_labels, dim=0),
-            thresholds,
-        )
-        metrics.update({f"pix_{key}": value for key, value in pixel_metrics.items()})
-        pix_threshold, pix_iou = best_threshold(metrics, prefix="pix_iou_pos")
-        metrics["best_pix_threshold"] = pix_threshold
-        metrics["best_pix_iou_pos"] = pix_iou
-
-    return metrics
-
-
 def trainable_state_dict(model: nn.Module) -> dict[str, torch.Tensor]:
-    return {
-        name: parameter.detach().cpu().clone()
-        for name, parameter in model.named_parameters()
-        if parameter.requires_grad
-    }
+    """Backward-compatible alias for adapter-only serialization."""
+    return adapter_state_dict(model)
 
 
 def load_trainable_state_dict(model: nn.Module, state: dict[str, torch.Tensor]) -> None:
-    named = dict(model.named_parameters())
-    for name, value in state.items():
-        named[name].data.copy_(value.to(named[name].device))
+    """Backward-compatible alias for loading adapter-only weights."""
+    load_adapter_state_dict(model, state)
 
 
 def run_dir_for(args: argparse.Namespace, encoder_name: str, model_name: str, tuning: str, objective: str) -> Path:
@@ -471,7 +310,7 @@ def load_completed_result(
     expected_objective: str,
 ) -> dict[str, Any] | None:
     metrics_path = run_dir / "metrics.json"
-    checkpoint_path = run_dir / "best_trainable.pt"
+    checkpoint_path = run_dir / "checkpoint_index.json"
     if not metrics_path.exists():
         return None
     if require_checkpoint and not checkpoint_path.exists():
@@ -483,6 +322,10 @@ def load_completed_result(
     if int(result.get("grad_accum_steps", 1)) != expected_grad_accum_steps:
         return None
     if expected_objective.startswith("nce") and result.get("info_nce_version") != INFO_NCE_VERSION:
+        return None
+    if expected_objective == "lejepa" and result.get("sigreg_version") != SIGREG_VERSION:
+        return None
+    if result.get("reproducibility_version") != REPRODUCIBILITY_VERSION:
         return None
     return result
 
@@ -503,7 +346,7 @@ def run_experiment(
     if args.skip_completed:
         completed = load_completed_result(
             run_dir,
-            require_checkpoint=args.save_checkpoints,
+            require_checkpoint=True,
             expected_batch_size=expected_batch_size,
             expected_grad_accum_steps=args.grad_accum_steps,
             expected_objective=objective,
@@ -520,6 +363,8 @@ def run_experiment(
             base_train_loader.dataset,
             batch_sampler=balanced_sampler,
             num_workers=args.num_workers,
+            worker_init_fn=seed_data_worker,
+            generator=data_loader_generator(args.seed, 0),
             collate_fn=_collate_images,
         )
         sampling_scheme = "balanced_50_50_with_epoch_resampling"
@@ -530,68 +375,48 @@ def run_experiment(
             # sample order for a given experiment seed.
             train_loader.generator.manual_seed(args.seed)
         sampling_scheme = "seeded_random_without_replacement"
-    model, model_meta = configure_model(encoder_name, model_name, tuning, device)
-    info_nce_projector = None
-    if objective.startswith("nce"):
-        info_nce_projector = ContrastiveProjectionHead(512, args.info_nce_projection_dim).to(device)
-        model.add_module("contrastive_projector", info_nce_projector)
-        projector_params = sum(parameter.numel() for parameter in info_nce_projector.parameters())
-        model_meta["contrastive_projector_params"] = projector_params
-        model_meta["trainable_params"] += projector_params
-        model_meta["total_params"] += projector_params
-    else:
-        model_meta["contrastive_projector_params"] = 0
-    optimizer = optimizer_for(model, tuning, args)
-
-    scheduler = None
-    if args.scheduler == "cosine":
-        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs)
-    elif args.scheduler == "step":
-        scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=max(1, args.epochs // 3), gamma=0.1)
-
-    criterion = nn.CrossEntropyLoss(label_smoothing=args.label_smoothing)
     objective_weight = 0.0 if objective == "none" else args.objective_weight
-    lejepa_loss_fn = build_lejepa_loss(args, device) if objective == "lejepa" and objective_weight > 0.0 else None
-
-    history: list[dict[str, Any]] = []
-    best_val = -1.0
-    best_state: dict[str, torch.Tensor] | None = None
-    for epoch in range(1, args.epochs + 1):
-        current_lr = optimizer.param_groups[0]["lr"]
-        train_metrics = train_one_epoch(
-            model,
-            train_loader,
-            optimizer,
-            criterion,
-            device,
-            objective=objective,
-            objective_weight=objective_weight,
-            info_nce_temp=args.info_nce_temp,
-            info_nce_top_k_percent=args.info_nce_top_k_percent,
-            info_nce_negative_tokens=args.info_nce_negative_tokens,
-            info_nce_projector=info_nce_projector,
-            lejepa_loss_fn=lejepa_loss_fn,
-            grad_accum_steps=args.grad_accum_steps,
+    projector_factory = None
+    if objective.startswith("nce") or objective == "lejepa":
+        projector_factory = lambda: Projector(
+            "nce" if objective.startswith("nce") else "lejepa",
+            output_dim=args.info_nce_projection_dim,
+            weight=objective_weight,
+            temperature=args.info_nce_temp,
+            top_k_percent=args.info_nce_top_k_percent,
+            negative_tokens=args.info_nce_negative_tokens,
+            tokens_per_bag=args.lejepa_tokens_per_bag,
+            lejepa_num_slices=args.lejepa_num_slices,
+            lejepa_t_max=args.lejepa_t_max,
+            lejepa_n_points=args.lejepa_n_points,
         )
-        val_metrics = evaluate(model, val_loader, criterion, device, metadata["grid_size"], args.thresholds)
+    encoder_lr = args.encoder_lr if tuning == "full" else args.lora_lr
+    trainer = Trainer(
+        lambda: build_encoder_adapter(encoder_name, tuning),
+        lambda: build_head(model_name, input_dim=int(metadata["feature_dim"])),
+        projector_factory,
+        seed=args.seed,
+        device=device,
+        task=MILTask(tuple(metadata["grid_size"]), args.thresholds, args.label_smoothing),
+        optimizer=OptimizerConfig(
+            head_lr=args.head_lr,
+            encoder_lr=encoder_lr,
+            weight_decay=args.weight_decay,
+            scheduler=args.scheduler,
+            grad_accum_steps=args.grad_accum_steps,
+        ),
+    )
+    model_meta = model_metadata(trainer.model, tuning)
+    projector_params = (
+        0
+        if trainer.model.projector is None
+        else sum(parameter.numel() for parameter in trainer.model.projector.parameters())
+    )
+    model_meta["auxiliary_projector_params"] = projector_params
+    model_meta["trainable_params"] += projector_params
+    model_meta["total_params"] += projector_params
 
-        if scheduler is not None:
-            scheduler.step()
-
-        row = {
-            "epoch": epoch,
-            "lr": current_lr,
-            "train_loss": train_metrics["loss"],
-            "train_acc": train_metrics["acc"],
-            "train_ce_loss": train_metrics["ce_loss"],
-            "train_nce_loss": train_metrics["nce_loss"],
-            "train_nce_active_fraction": train_metrics["nce_active_fraction"],
-            **{f"val_{key}": value for key, value in val_metrics.items()},
-        }
-        history.append(row)
-        if val_metrics["best_iou_pos"] > best_val:
-            best_val = val_metrics["best_iou_pos"]
-            best_state = trainable_state_dict(model)
+    def report_epoch(epoch: int, train_metrics: dict[str, float], val_metrics: dict[str, float], current_lr: float) -> None:
         pix_info = ""
         if "best_pix_iou_pos" in val_metrics:
             pix_info = f" val_pix_iou_pos={val_metrics['best_pix_iou_pos']:.3f}@{val_metrics['best_pix_threshold']:.2f}"
@@ -604,20 +429,22 @@ def run_experiment(
             f"{pix_info}",
             flush=True,
         )
-
-    if best_state is not None:
-        load_trainable_state_dict(model, best_state)
-    val_metrics = evaluate(model, val_loader, criterion, device, metadata["grid_size"], args.thresholds)
-    test_metrics = evaluate(model, test_loader, criterion, device, metadata["grid_size"], args.thresholds)
-    val_selected_threshold = val_metrics["best_threshold"]
-    test_metrics["val_selected_threshold"] = val_selected_threshold
-    test_metrics["val_selected_iou_pos"] = test_metrics[f"iou_pos@{val_selected_threshold:.2f}"]
-    if "best_pix_threshold" in val_metrics:
-        val_selected_pix_threshold = val_metrics["best_pix_threshold"]
-        test_metrics["val_selected_pix_threshold"] = val_selected_pix_threshold
-        test_metrics["val_selected_pix_iou_pos"] = test_metrics[
-            f"pix_iou_pos@{val_selected_pix_threshold:.2f}"
-        ]
+    fit = trainer.fit(
+        train_loader,
+        val_loader,
+        test_loader,
+        epochs=args.epochs,
+        run_dir=run_dir,
+        checkpoint_metadata={
+            "encoder": encoder_name,
+            "model": model_name,
+            "regime": tuning,
+            "objective": objective,
+            "lora_rank": model_meta["lora_rank"],
+            "projection_dim": args.info_nce_projection_dim if objective != "none" else None,
+        },
+        on_epoch=report_epoch,
+    )
     result = {
         "encoder": encoder_name,
         "model": model_name,
@@ -637,9 +464,12 @@ def run_experiment(
         "info_nce_negative_tokens": args.info_nce_negative_tokens,
         "info_nce_projection_dim": args.info_nce_projection_dim,
         "info_nce_version": INFO_NCE_VERSION if objective.startswith("nce") else None,
+        "sigreg_version": SIGREG_VERSION if objective == "lejepa" else None,
         "train_sampling": sampling_scheme,
         "balanced_class_draws_per_epoch": len(train_loader) * (metadata["batch_size"] // 2) if objective == "nce_balanced" else None,
         "lejepa_num_slices": args.lejepa_num_slices,
+        "lejepa_t_max": args.lejepa_t_max,
+        "lejepa_tokens_per_bag": args.lejepa_tokens_per_bag,
         "lejepa_n_points": args.lejepa_n_points,
         "head_lr": args.head_lr,
         "encoder_lr": args.encoder_lr,
@@ -648,19 +478,21 @@ def run_experiment(
         "label_smoothing": args.label_smoothing,
         **metadata,
         **model_meta,
-        "best_val": val_metrics,
-        "test": test_metrics,
-        "history": history,
+        "best_epoch": fit.best_epoch,
+        "checkpoint_selection": fit.checkpoint_selection,
+        "best_val": fit.best_validation,
+        "test": fit.test,
+        "history": fit.history,
+        "reproducibility_version": REPRODUCIBILITY_VERSION,
+        "reproducibility": reproducibility_metadata(args.seed, device),
     }
 
-    if args.save_checkpoints and best_state is not None:
-        torch.save(best_state, run_dir / "best_trainable.pt")
     with (run_dir / "metrics.json").open("w", encoding="utf-8") as f:
         json.dump(result, f, indent=2)
     with (run_dir / "history.csv").open("w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=sorted(history[0].keys()))
+        writer = csv.DictWriter(f, fieldnames=sorted(fit.history[0].keys()))
         writer.writeheader()
-        writer.writerows(history)
+        writer.writerows(fit.history)
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
     return result

@@ -14,6 +14,7 @@ import torch.nn.functional as F
 from torch import nn
 from torch.utils.data import DataLoader, Dataset
 
+from .checkpoints import best_adapter_checkpoint, load_adapter_checkpoint, load_adapter_state_dict
 from .data import (
     DEFAULT_SPLIT_SEED,
     FeatureDataset,
@@ -181,13 +182,15 @@ def group_for(path: Path, row: dict[str, Any]) -> str:
 
 def run_dir_for(summary_path: Path, row: dict[str, Any], group: str) -> Path:
     run_name = f"{row['encoder']}_{row['model']}"
-    if group == "finetune":
+    if group in {"finetune", "upperbound"}:
         run_name += f"_{row['tuning']}"
     run_name += f"_seed{row['seed']}"
     return summary_path.parent / "runs" / run_name
 
 
 def checkpoint_for(run_dir: Path, group: str) -> Path:
+    if (run_dir / "checkpoint_index.json").exists():
+        return best_adapter_checkpoint(run_dir)
     if group == "frozen":
         return run_dir / "best_head.pt"
     if group == "finetune":
@@ -411,11 +414,14 @@ def evaluate_seg_features(
     masks: list[torch.Tensor] = []
     labels_out: list[torch.Tensor] = []
     for batch in loader:
-        features = batch["features"].to(device)
         pixel_masks = batch["pixel_mask"].to(device)
-        if "class_tokens" in batch:
+        if "image" in batch:
+            output = model(batch["image"].to(device))
+        elif "class_tokens" in batch:
+            features = batch["features"].to(device)
             output = model(features, batch["class_tokens"].to(device))
         else:
+            features = batch["features"].to(device)
             output = model(features)
         logits = output["seg_logits"]
         resized_logits = resize_heatmaps(logits.detach(), tuple(int(value) for value in pixel_masks.shape[-2:])).to(device)
@@ -442,9 +448,10 @@ def load_feature_cache(root: Path, summary_path: Path, row: dict[str, Any], data
 
 
 def build_legacy_or_current_seg_head(row: dict[str, Any], cache: dict[str, Any], checkpoint: Path) -> nn.Module:
-    state = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    state = load_adapter_checkpoint(checkpoint)
     if state is None:
         raise RuntimeError(f"Checkpoint is empty: {checkpoint}")
+    state = {key.removeprefix("head."): value for key, value in state.items()}
     grid_size = tuple(cache["grid_size"])
     input_dim = int(cache["feature_dim"])
     head_name = row["model"]
@@ -555,10 +562,15 @@ def evaluate_one(
         cache = with_scaled_pixel_masks(cache, data_root, split_seed, eval_mask_size)
         val_loader, test_loader = feature_loaders(cache, batch_size, num_workers)
         model = build_head(row["model"], input_dim=int(cache["feature_dim"]))
-        state = torch.load(checkpoint, map_location="cpu", weights_only=True)
+        state = load_adapter_checkpoint(checkpoint)
         if state is None:
             raise RuntimeError(f"Checkpoint is empty: {checkpoint}")
-        model.load_state_dict(state, strict=True)
+        head_state = {
+            key.removeprefix("head."): value
+            for key, value in state.items()
+            if not key.startswith(("auxiliary_projector.", "contrastive_projector."))
+        }
+        model.load_state_dict(head_state, strict=True)
         model.to(device)
         grid_size = tuple(cache["grid_size"])
         val_metrics = evaluate_mil_features(model, val_loader, device, grid_size, thresholds)
@@ -585,15 +597,36 @@ def evaluate_one(
             pixel_mask_scale,
         )
         model, model_meta = configure_model(row["encoder"], row["model"], row["tuning"], device)
-        state = torch.load(checkpoint, map_location="cpu", weights_only=True)
+        state = load_adapter_checkpoint(checkpoint)
         if state is None:
             raise RuntimeError(f"Checkpoint is empty: {checkpoint}")
+        state = {key: value for key, value in state.items() if not key.startswith(("auxiliary_projector.", "contrastive_projector."))}
         load_trainable_state_dict(model, state)
         metadata.update(model_meta)
         metadata["grid_size"] = grid_size_for_encoder(row["encoder"])
         metadata["img_size"] = int(requested_encoder_specs()[row["encoder"]].image_size)
         val_metrics = evaluate_mil_images(model, val_loader, device, metadata["grid_size"], thresholds)
         test_metrics = evaluate_mil_images(model, test_loader, device, metadata["grid_size"], thresholds)
+        return result_record(root, summary_path, row, group, checkpoint, val_metrics, test_metrics, metadata=metadata)
+
+    if row.get("tuning", "frozen") != "frozen":
+        from .train_upperbound import configure_online_model
+
+        val_loader, test_loader, metadata = pixel_loaders_for_finetune(
+            data_root, row["encoder"], split_seed, batch_size, num_workers, pixel_mask_scale
+        )
+        spec = requested_encoder_specs()[row["encoder"]]
+        model_metadata = {
+            "grid_size": (spec.image_size // spec.patch_size, spec.image_size // spec.patch_size),
+            "mask_size": (spec.image_size, spec.image_size),
+        }
+        model, model_meta = configure_online_model(
+            row["encoder"], row["model"], row["tuning"], model_metadata, device
+        )
+        load_adapter_state_dict(model, load_adapter_checkpoint(checkpoint))
+        metadata.update(model_meta)
+        val_metrics = evaluate_seg_features(model, val_loader, device, thresholds)
+        test_metrics = evaluate_seg_features(model, test_loader, device, thresholds)
         return result_record(root, summary_path, row, group, checkpoint, val_metrics, test_metrics, metadata=metadata)
 
     cache, cache_path = load_feature_cache(root, summary_path, row, data_root)

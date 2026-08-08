@@ -12,7 +12,8 @@ flowchart LR
     B --> FZ["Frozen Cached"]
     B --> L4["LoRA rank 4"]
     B --> L8["LoRA rank 8"]
-    B --> UB["Upperbound: frozen feature"]
+    B --> UBF["Upperbound: frozen feature"]
+    B --> UBL["Upperbound: LoRA4 / LoRA8"]
 
     FZ --> T["Patch-token bag"]
     L4 --> T
@@ -27,8 +28,10 @@ flowchart LR
     O --> NB["nce_balanced: 4 negative + 4 positive"]
     O --> LJ["lejepa: SIGReg regularizer"]
 
-    UB --> PS["PatchSeg"]
-    UB --> DPT["DPT-style decoder"]
+    UBF --> PS["PatchSeg"]
+    UBF --> DPT["DPT-style decoder"]
+    UBL --> PS
+    UBL --> DPT
     PS --> DL["Dense-mask BCE + Dice"]
     DPT --> DL
 
@@ -45,12 +48,13 @@ flowchart LR
 - Weak-MIL head: `abmil`, `transmil`
 - Weak-MIL regime: `fz`, `lora4`, `lora8`
 - Weak-MIL objective: `none`, `nce`, `nce_balanced`, `lejepa`
-- Upperbound head: `patchseg`, `dpt`
-- Training seed: `42`, `24`, `12`
+- Upperbound head: `patchseg`, `dpt` (각각 frozen, LoRA4, LoRA8)
+- Frozen/Upperbound-Frozen seed: `42`, `24`, `12`
+- LoRA/Upperbound-LoRA seed: 대표 seed `42` 하나
 - Dataset split seed: 항상 `1234`
 - Mini-batch / effective batch: 항상 `8 / 8`
 
-기본 실험은 Frozen Cached 168개, LoRA 336개, Upperbound 42개로 총 546개 모델 run을 생성한다. `online-frozen`은 구현되어 있지만 기본적으로 꺼져 있어 위 개수에 포함되지 않는다.
+LoRA 계열은 계산 비용을 통제하기 위해 셸 스크립트에 명시된 대표 seed 하나만 사용한다. `online-frozen`은 구현되어 있지만 기본적으로 꺼져 있다. 모든 epoch는 base encoder를 제외한 adapter-only checkpoint로 저장한다.
 
 ## 2. Backbone과 patch-token bag
 
@@ -181,7 +185,8 @@ flowchart TB
     NCE --> SUM["Total loss"]
     CE --> SUM
 
-    PF --> FLAT["Flatten batch and patch axes"]
+    PF --> PROJ["Shared learned projector"]
+    PROJ --> FLAT["Fixed tokens per bag, then flatten"]
     FLAT --> SIG["LeJEPA SIGReg: Epps–Pulley + random slicing"]
     SIG --> SUM
 ```
@@ -232,7 +237,7 @@ q_i=g(h_i), \qquad k_i^+=g(h_{\pi(i)}), \qquad k_j^-=g(h_j^-)
 
 ### `lejepa`: SIGReg regularization
 
-MIL head의 최종 patch feature \([B,N,512]\)를 \([B\!\times\!N,512]\)로 flatten한 뒤, pinned `lejepa` package의 `EppsPulley`와 `SlicingUnivariateTest`를 적용한다.
+MIL head의 최종 patch feature \([B,N,512]\)를 NCE와 같은 구조의 학습 가능한 projector에 통과시킨다. Bag마다 고정된 수의 token을 선택한 뒤 flatten하여 pinned `lejepa` package의 `EppsPulley`와 `SlicingUnivariateTest`를 적용한다. NCE는 projector 출력에 L2 normalization을 적용하고, SIGReg는 signed raw projection을 사용한다.
 
 \[
 \mathcal{L} = \mathcal{L}_{CE} + 0.1\mathcal{L}_{SIGReg}
@@ -256,7 +261,7 @@ flowchart LR
     PX --> L
 ```
 
-Upperbound는 image label만 사용하는 ABMIL/TransMIL과 달리 dense mask를 학습 target으로 사용한다. 따라서 같은 head factor로 합쳐 비교하면 안 되며, 약지도 localization의 성능 상한 참고선으로 사용한다.
+Upperbound는 image label만 사용하는 ABMIL/TransMIL과 달리 dense mask를 학습 target으로 사용한다. PatchSeg와 DPT 모두 frozen, LoRA4, LoRA8 backbone regime을 지원한다. 따라서 같은 head factor로 합쳐 비교하면 안 되며, 약지도 localization의 성능 상한 참고선으로 사용한다.
 
 - `PatchSeg`: 각 patch token에 `Linear → GELU → Linear(1)`을 적용해 patch-grid mask를 예측한다.
 - `DPT`: TIPSv2 repository의 `SegmentationDecoder`를 사용한다. Backbone의 서로 다른 4개 normalized intermediate layer와 각 layer의 실제 CLS token을 캐시한다. 12-block ViT는 공식 ViT-B 설정 `[2,5,8,11]`, 23-block PE-Lang은 `[5,11,17,22]`를 고정 사용한다. CLS token이 없는 SigLIP은 가짜 token을 만들지 않고 공식 decoder의 `readout_type="ignore"`를 사용한다. 나머지 backbone은 `project` readout으로 실제 CLS를 합친다. Decoder의 reassemble channel은 embedding dimension에 맞춰 `(D/8,D/4,D/2,D)`로 설정하며, 네 scale을 bottom-up fusion한 뒤 입력 해상도 pixel logits를 생성한다.

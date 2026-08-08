@@ -18,6 +18,22 @@ if [[ ! -x "$EXPERIMENT_PYTHON" ]]; then
   exit 2
 fi
 
+run_experiment_python() {
+  local experiment_seed="$1"
+  shift
+  env \
+    PYTHONHASHSEED="$experiment_seed" \
+    CUBLAS_WORKSPACE_CONFIG="${CUBLAS_WORKSPACE_CONFIG:-:4096:8}" \
+    OMP_NUM_THREADS="${MIL_CPU_THREADS:-1}" \
+    MKL_NUM_THREADS="${MIL_CPU_THREADS:-1}" \
+    OPENBLAS_NUM_THREADS="${MIL_CPU_THREADS:-1}" \
+    NUMEXPR_NUM_THREADS="${MIL_CPU_THREADS:-1}" \
+    NVIDIA_TF32_OVERRIDE=0 \
+    TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=0 \
+    MIL_STRICT_REPRODUCIBILITY=1 \
+    "$EXPERIMENT_PYTHON" "$@"
+}
+
 read -r -a BACKBONE_ARGS <<< "${BACKBONES}"
 read -r -a MIL_HEAD_ARGS <<< "${MIL_HEADS}"
 read -r -a DENSE_HEAD_ARGS <<< "${DENSE_HEADS}"

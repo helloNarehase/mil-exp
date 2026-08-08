@@ -19,6 +19,18 @@ IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".tif", ".tiff"}
 DEFAULT_SPLIT_SEED = 1234
 
 
+def seed_data_worker(worker_id: int) -> None:
+    """Seed Python/NumPy explicitly from PyTorch's deterministic worker seed."""
+    del worker_id
+    worker_seed = torch.initial_seed() % (2**32)
+    random.seed(worker_seed)
+    np.random.seed(worker_seed)
+
+
+def data_loader_generator(seed: int, stream: int = 0) -> torch.Generator:
+    return torch.Generator().manual_seed(int(seed) + int(stream) * 1_000_003)
+
+
 class BalancedBatchSampler(Sampler[list[int]]):
     """Seeded binary batches with an exact 50/50 class ratio."""
 

@@ -5,7 +5,8 @@ EXPERIMENT_ROOT="$(cd "$(dirname "$0")" && pwd)"
 cd "$EXPERIMENT_ROOT"
 
 export SEEDS="${SEEDS:-42 24 12}"
-export LORA_SEEDS="${LORA_SEEDS:-$SEEDS}"
+# LoRA/UB-LoRA use one representative seed. Override with LORA_SEED=<seed>.
+export LORA_SEED="${LORA_SEED:-42}"
 export SPLIT_SEED="${SPLIT_SEED:-1234}"
 export EXPERIMENT_PYTHON="${EXPERIMENT_PYTHON:-$EXPERIMENT_ROOT/.venv/bin/python}"
 

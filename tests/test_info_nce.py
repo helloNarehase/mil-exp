@@ -4,7 +4,7 @@ import pytest
 import torch
 from torch import nn
 
-from mil.train import ContrastiveProjectionHead, info_nce_loss
+from mil.train import ContrastiveProjectionHead, info_nce_loss, sample_projected_tokens
 
 
 def test_info_nce_uses_fixed_negative_token_budget_and_backpropagates() -> None:
@@ -65,3 +65,15 @@ def test_info_nce_prefers_the_paired_positive_over_negative_keys() -> None:
     )
 
     assert loss.item() < 1e-3
+
+
+def test_shared_projector_produces_signed_fixed_budget_sigreg_features() -> None:
+    features = torch.rand(3, 196, 16, requires_grad=True)
+    projector = ContrastiveProjectionHead(16, 8)
+
+    projected = sample_projected_tokens(features, projector, tokens_per_bag=32)
+    projected.square().mean().backward()
+
+    assert projected.shape == (3 * 32, 8)
+    assert (projected < 0).any()
+    assert features.grad is not None

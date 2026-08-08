@@ -13,8 +13,10 @@ from timm.models.vision_transformer import VisionTransformer
 
 import mil.train as train_module
 from mil.data import TileRecord
+from mil.encoder_adapters import EncodedFeatures, EncoderAdapter
 from mil.encoders import EncoderSpec, TimmPatchEncoder, requested_encoder_specs
-from mil.models import DPTSegHead
+from mil.heads import DPTHead as DPTSegHead
+from mil.trainer import ExperimentModel
 
 
 class RecordingSegmentationDecoder(nn.Module):
@@ -96,6 +98,32 @@ def test_dpt_uses_ignore_readout_for_a_backbone_without_cls(monkeypatch: pytest.
     assert logits.shape == (2, 16, 16)
     assert decoder.received is not None
     assert all(cls_token is None for cls_token, _ in decoder.received)
+
+
+def test_online_dpt_keeps_intermediate_encoder_gradients(monkeypatch: pytest.MonkeyPatch) -> None:
+    install_fake_tips_decoder(monkeypatch)
+
+    class DifferentiableEncoder(EncoderAdapter):
+        def __init__(self) -> None:
+            super().__init__()
+            self.tuning = "test"
+            self.spec = None
+            self.scale = nn.Parameter(torch.tensor(1.0))
+
+        def forward(self, batch, feature_kind):
+            images = batch["image"]
+            base = images.mean(dim=1, keepdim=True).repeat(1, 32, 1, 1) * self.scale
+            features = torch.stack([base + index for index in range(4)], dim=1)
+            class_tokens = torch.stack([base.mean(dim=(2, 3)) for _ in range(4)], dim=1)
+            return EncodedFeatures(intermediates=features, class_tokens=class_tokens)
+
+    encoder = DifferentiableEncoder()
+    head = DPTSegHead(input_dim=32, grid_size=(4, 4), output_size=(8, 8), hidden_dim=8)
+    model = ExperimentModel(encoder, head)
+
+    model({"image": torch.randn(2, 3, 4, 4)})["seg_logits"].mean().backward()
+
+    assert encoder.scale.grad is not None
 
 
 def test_backbone_dpt_layer_taps_are_fixed_by_architecture_depth() -> None:

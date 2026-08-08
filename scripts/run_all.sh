@@ -9,3 +9,4 @@ if [[ "${RUN_ONLINE_FROZEN:-0}" =~ ^(1|true|yes|on)$ ]]; then
 fi
 "$SCRIPT_DIR/run_upperbound.sh"
 "$SCRIPT_DIR/run_lora.sh"
+"$SCRIPT_DIR/run_upperbound_lora.sh"

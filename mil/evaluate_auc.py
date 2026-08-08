@@ -14,12 +14,20 @@ import torch.nn.functional as F
 from torch import nn
 from torch.utils.data import DataLoader
 
+from mil.checkpoints import best_adapter_checkpoint, load_adapter_checkpoint, load_adapter_state_dict
 from mil.data import FeatureDataset
 from mil.metrics import best_threshold, threshold_iou
 from mil.utils import auto_device, ensure_dir, project_root, seed_everything
 
 
 THRESHOLDS = [0.10, 0.20, 0.30, 0.40, 0.50, 0.60, 0.70, 0.80, 0.90]
+
+
+def resolve_checkpoint(run_dir: Path, legacy_name: str) -> Path:
+    index_path = run_dir / "checkpoint_index.json"
+    if index_path.exists():
+        return best_adapter_checkpoint(run_dir)
+    return run_dir / legacy_name
 
 
 class LegacyDPTSegHead(nn.Module):
@@ -49,9 +57,10 @@ class LegacyDPTSegHead(nn.Module):
 
 def build_legacy_or_current_seg_head_fixed(row: dict[str, Any], cache: dict[str, Any], checkpoint: Path) -> nn.Module:
     from mil.models import DPT_IMPLEMENTATION_VERSION, build_seg_head
-    state = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    state = load_adapter_checkpoint(checkpoint)
     if state is None:
         raise RuntimeError(f"Checkpoint is empty: {checkpoint}")
+    state = {key.removeprefix("head."): value for key, value in state.items()}
     grid_size = tuple(cache["grid_size"])
     input_dim = int(cache["feature_dim"])
     head_name = row["model"]
@@ -286,11 +295,14 @@ def evaluate_seg_features_auc(
     all_labels: list[torch.Tensor] = []
 
     for batch in loader:
-        features = batch["features"].to(device)
         pixel_masks = batch["pixel_mask"].to(device)
-        if "class_tokens" in batch:
+        if "image" in batch:
+            output = model(batch["image"].to(device))
+        elif "class_tokens" in batch:
+            features = batch["features"].to(device)
             output = model(features, batch["class_tokens"].to(device))
         else:
+            features = batch["features"].to(device)
             output = model(features)
         logits = output["seg_logits"]
 
@@ -411,10 +423,15 @@ def evaluate_one_auc(
         cache = with_scaled_pixel_masks(cache, data_root, int(row["seed"]), eval_mask_size)
         val_loader, test_loader = feature_loaders(cache, batch_size, num_workers)
         model = build_head(row["model"], input_dim=int(cache["feature_dim"]))
-        state = torch.load(checkpoint, map_location="cpu", weights_only=True)
+        state = load_adapter_checkpoint(checkpoint)
         if state is None:
             raise RuntimeError(f"Checkpoint is empty: {checkpoint}")
-        model.load_state_dict(state, strict=True)
+        head_state = {
+            key.removeprefix("head."): value
+            for key, value in state.items()
+            if not key.startswith(("auxiliary_projector.", "contrastive_projector."))
+        }
+        model.load_state_dict(head_state, strict=True)
         model.to(device)
         grid_size = tuple(cache["grid_size"])
         val_metrics = evaluate_mil_features_auc(model, val_loader, device, grid_size, thresholds)
@@ -430,21 +447,44 @@ def evaluate_one_auc(
             pixel_mask_scale,
         )
         model, model_meta = configure_model(row["encoder"], row["model"], row["tuning"], device)
-        state = torch.load(checkpoint, map_location="cpu", weights_only=True)
+        state = load_adapter_checkpoint(checkpoint)
         if state is None:
             raise RuntimeError(f"Checkpoint is empty: {checkpoint}")
+        state = {key: value for key, value in state.items() if not key.startswith(("auxiliary_projector.", "contrastive_projector."))}
         load_trainable_state_dict(model, state)
         grid_size = grid_size_for_encoder(row["encoder"])
         val_metrics = evaluate_mil_images_auc(model, val_loader, device, grid_size, thresholds)
         test_metrics = evaluate_mil_images_auc(model, test_loader, device, grid_size, thresholds)
 
-    else:  # upperbound
+    elif row.get("tuning", "frozen") == "frozen":
         cache, cache_path = load_feature_cache(root, summary_path, row, data_root)
         eval_mask_size = int(cache["img_size"]) * pixel_mask_scale
         cache = with_scaled_pixel_masks(cache, data_root, int(row["seed"]), eval_mask_size)
         val_loader, test_loader = feature_loaders(cache, batch_size, num_workers)
         model = build_legacy_or_current_seg_head_fixed(row, cache, checkpoint)
         model.to(device)
+        val_metrics = evaluate_seg_features_auc(model, val_loader, device, thresholds)
+        test_metrics = evaluate_seg_features_auc(model, test_loader, device, thresholds)
+
+    else:  # online UB-LoRA
+        from mil.train_upperbound import configure_online_model
+        from mil.encoders import requested_encoder_specs
+
+        val_loader, test_loader, loader_meta = pixel_loaders_for_finetune(
+            data_root,
+            row["encoder"],
+            int(row.get("split_seed", 1234)),
+            batch_size,
+            num_workers,
+            pixel_mask_scale,
+        )
+        spec = requested_encoder_specs()[row["encoder"]]
+        metadata = {
+            "grid_size": (spec.image_size // spec.patch_size, spec.image_size // spec.patch_size),
+            "mask_size": (spec.image_size, spec.image_size),
+        }
+        model, _ = configure_online_model(row["encoder"], row["model"], row["tuning"], metadata, device)
+        load_adapter_state_dict(model, load_adapter_checkpoint(checkpoint))
         val_metrics = evaluate_seg_features_auc(model, val_loader, device, thresholds)
         test_metrics = evaluate_seg_features_auc(model, test_loader, device, thresholds)
 
@@ -542,7 +582,7 @@ def discover_runs_from_dirs(root: Path) -> list[dict[str, Any]]:
                 else:
                     continue
 
-                checkpoint = run_dir / "best_head.pt"
+                checkpoint = resolve_checkpoint(run_dir, "best_head.pt")
                 if checkpoint.exists():
                     img_size = specs[encoder].image_size if encoder in specs else 256
                     runs.append({
@@ -570,16 +610,20 @@ def discover_runs_from_dirs(root: Path) -> list[dict[str, Any]]:
                 parts = name.split("_seed")
                 seed = int(parts[1])
                 prefix = parts[0]
-                if prefix.endswith("_dpt"):
-                    encoder = prefix[:-4]
-                    model = "dpt"
-                elif prefix.endswith("_patchseg"):
-                    encoder = prefix[:-9]
-                    model = "patchseg"
-                else:
+                parsed = None
+                for model_name in ("dpt", "patchseg"):
+                    for tuning_name in ("frozen", "lora4", "lora8"):
+                        suffix = f"_{model_name}_{tuning_name}"
+                        if prefix.endswith(suffix):
+                            parsed = (prefix[: -len(suffix)], model_name, tuning_name)
+                            break
+                    if parsed is not None:
+                        break
+                if parsed is None:
                     continue
+                encoder, model, tuning = parsed
 
-                checkpoint = run_dir / "best_seg_head.pt"
+                checkpoint = resolve_checkpoint(run_dir, "best_seg_head.pt")
                 if checkpoint.exists():
                     img_size = specs[encoder].image_size if encoder in specs else 256
                     row_metadata: dict[str, Any] = {}
@@ -602,6 +646,7 @@ def discover_runs_from_dirs(root: Path) -> list[dict[str, Any]]:
                             "model": model,
                             "seed": seed,
                             "img_size": img_size,
+                            "tuning": tuning,
                             **row_metadata,
                         },
                         "group": "upperbound",
@@ -647,7 +692,7 @@ def discover_runs_from_dirs(root: Path) -> list[dict[str, Any]]:
                     if parsed is not None:
                         encoder, model, tuning, display_tuning = parsed
 
-                        checkpoint = run_dir / "best_trainable.pt"
+                        checkpoint = resolve_checkpoint(run_dir, "best_trainable.pt")
                         if checkpoint.exists():
                             img_size = specs[encoder].image_size if encoder in specs else 256
                             runs.append({

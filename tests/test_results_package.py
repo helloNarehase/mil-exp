@@ -46,12 +46,12 @@ def test_package_collects_all_regimes_and_preserves_metrics(tmp_path: Path) -> N
     }
     assert package["coverage"] == {
         "run_count": 4,
-        "regime_counts": {"fz": 1, "lora4": 1, "online-frozen": 1, "upperbound": 1},
+        "regime_counts": {"fz": 1, "lora4": 1, "online-frozen": 1, "upperbound-frozen": 1},
     }
     assert {run["regime"] for run in package["runs"]} == {
         "fz",
         "online-frozen",
         "lora4",
-        "upperbound",
+        "upperbound-frozen",
     }
     assert all(run["metrics"]["history"] == common["history"] for run in package["runs"])

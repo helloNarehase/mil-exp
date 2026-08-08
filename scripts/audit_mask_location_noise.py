@@ -12,6 +12,7 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from mil.checkpoints import best_adapter_checkpoint, load_adapter_checkpoint, load_adapter_state_dict
 from mil.data import build_mask_by_image, build_records
 from mil.metrics import binary_iou, minmax_normalize
 from mil.models import build_seg_head
@@ -120,7 +121,12 @@ def main() -> None:
         anns_by_img[int(ann["image_id"])].append(ann)
 
     cache_path = ROOT / "outputs" / "features" / f"{ENCODER}_img{IMG_SIZE}_seed{SEED}.pt"
-    checkpoint = ROOT / "outputs_upperbound_dpt_mask" / "runs" / f"{ENCODER}_dpt_seed{SEED}" / "best_seg_head.pt"
+    run_dir = ROOT / "outputs_upperbound" / "runs" / f"{ENCODER}_dpt_frozen_seed{SEED}"
+    checkpoint = (
+        best_adapter_checkpoint(run_dir)
+        if (run_dir / "checkpoint_index.json").exists()
+        else ROOT / "outputs_upperbound_dpt_mask" / "runs" / f"{ENCODER}_dpt_seed{SEED}" / "best_seg_head.pt"
+    )
     cache = torch.load(cache_path, map_location="cpu", weights_only=False)
     cache = ensure_pixel_masks_in_cache(cache, ROOT / "data", SEED, cache_path=None)
 
@@ -130,7 +136,7 @@ def main() -> None:
         grid_size=tuple(cache["grid_size"]),
         output_size=tuple(cache["mask_size"]),
     )
-    model.load_state_dict(torch.load(checkpoint, map_location="cpu"))
+    load_adapter_state_dict(model, load_adapter_checkpoint(checkpoint))
     model.eval()
 
     per_sample_rows: list[dict[str, object]] = []
