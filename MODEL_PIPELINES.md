@@ -54,7 +54,35 @@ flowchart LR
 - Dataset split seed: 항상 `1234`
 - Mini-batch / effective batch: 항상 `8 / 8`
 
-LoRA 계열은 계산 비용을 통제하기 위해 셸 스크립트에 명시된 대표 seed 하나만 사용한다. `online-frozen`은 구현되어 있지만 기본적으로 꺼져 있다. 모든 epoch는 base encoder를 제외한 adapter-only checkpoint로 저장한다.
+LoRA 계열은 계산 비용을 통제하기 위해 `run_exp.sh`와 LoRA runner에 명시된 대표 seed `42` 하나만 사용한다. 이 규칙은 공유 default env의 복수 seed 설정이 아니라 `LORA_SEED` 정책이다. `online-frozen`은 구현되어 있지만 기본적으로 꺼져 있다. 모든 epoch는 base encoder를 제외한 adapter-only checkpoint로 저장한다.
+
+### 공통 조립 구조
+
+```mermaid
+flowchart LR
+    TR["Trainer(seed, optimizer, task)"] --> EN{"Encoder factory"}
+    TR --> HD{"Head factory"}
+    TR --> PJ{"Optional Projector factory"}
+    EN --> F["FrozenEncoder cached / online"]
+    EN --> L["LoRAEncoder r=4 / r=8"]
+    HD --> A["ABMIL"]
+    HD --> T["TransMIL"]
+    HD --> P["PatchSeg"]
+    HD --> D["DPTHead"]
+    PJ --> N["Projector nce"]
+    PJ --> J["Projector lejepa"]
+```
+
+실제 CLI는 모두 `Trainer(encoder_factory, head_factory, projector_factory, seed=...)`로 수렴한다. Factory는 `Trainer` 내부에서 seed를 적용한 뒤 호출되므로, 객체를 먼저 만들어 전달하는 API는 허용하지 않는다. `Projector("nce")`와 `Projector("lejepa")`는 ABMIL/TransMIL에만 연결되며, dense-mask head에 projector를 전달하면 즉시 오류로 처리한다.
+
+| 파일 | 책임 |
+|---|---|
+| `mil/encoder_adapters.py` | `FrozenEncoder`, `LoRAEncoder`, encoder output 표준화 |
+| `mil/heads.py` | `ABMIL`, `TransMIL`, `PatchSeg`, `DPTHead` |
+| `mil/projectors.py` | NCE/LeJEPA projector와 규제 loss |
+| `mil/tasks.py` | MIL CE 또는 dense BCE+Dice 학습·평가 규칙 |
+| `mil/trainer.py` | 조립, optimizer, epoch loop, validation 선택 |
+| `mil/checkpoints.py` | epoch별 adapter-only 저장·로드 |
 
 ## 2. Backbone과 patch-token bag
 
@@ -211,7 +239,7 @@ Objective는 backbone 앞이나 head 뒤에 별도의 모델로 붙는 것이 �
 
 ### 공통 attention-selected intra-bag InfoNCE 계산
 
-1. MIL head의 512-dimensional patch feature를 학습 가능한 `Linear(512,512) → ReLU → Linear(512,128)` projection head에 통과시킨 뒤 L2 normalize한다.
+1. MIL head의 512-dimensional patch feature를 학습 가능한 `Linear(512,512) → LayerNorm → GELU → Linear(512,128)` projection head에 통과시킨 뒤 L2 normalize한다.
 2. Positive bag에서 attention 상위 10% patch를 선택한다. `topk` index 선택은 non-differentiable하므로 InfoNCE gradient가 attention score 자체로 직접 흐르지는 않는다.
 3. 선택된 각 patch를 query로 사용하고, 같은 positive bag에서 선택된 다른 patch 하나를 positive key로 pair한다. Prototype이나 class mean은 사용하지 않는다.
 4. Negative bag의 projected patch pool에서 정확히 128개를 seed-dependent random sampling해 negative key로 사용한다.
@@ -249,9 +277,13 @@ MIL head의 최종 patch feature \([B,N,512]\)를 NCE와 같은 구조의 학습
 
 ```mermaid
 flowchart LR
-    I["입력 이미지"] --> FE["Frozen pretrained backbone"]
-    FE --> PT["Cached final patch tokens"]
+    I["입력 이미지"] --> RG{"백본 regime"}
+    RG --> FE["Frozen: cached features"]
+    RG --> LE["LoRA4/8: online encoder"]
+    FE --> PT["Final patch tokens"]
     FE --> MS["4 normalized intermediate layers + actual CLS tokens"]
+    LE --> PT
+    LE --> MS
     PT --> PS["PatchSeg: MLP per token"]
     MS --> DP["TIPSv2 DPT reassemble + fusion decoder"]
     PS --> PM["Patch-grid mask logits"]
@@ -263,12 +295,16 @@ flowchart LR
 
 Upperbound는 image label만 사용하는 ABMIL/TransMIL과 달리 dense mask를 학습 target으로 사용한다. PatchSeg와 DPT 모두 frozen, LoRA4, LoRA8 backbone regime을 지원한다. 따라서 같은 head factor로 합쳐 비교하면 안 되며, 약지도 localization의 성능 상한 참고선으로 사용한다.
 
+Frozen UB는 final token(PatchSeg) 또는 4개 intermediate(DPT)를 먼저 cache하고 head만 학습한다. UB-LoRA는 cache를 사용하지 않고 이미지를 encoder에 online으로 통과시켜 LoRA parameter와 dense head를 같이 학습한다. UB에는 NCE/LeJEPA projector를 붙이지 않는다.
+
 - `PatchSeg`: 각 patch token에 `Linear → GELU → Linear(1)`을 적용해 patch-grid mask를 예측한다.
 - `DPT`: TIPSv2 repository의 `SegmentationDecoder`를 사용한다. Backbone의 서로 다른 4개 normalized intermediate layer와 각 layer의 실제 CLS token을 캐시한다. 12-block ViT는 공식 ViT-B 설정 `[2,5,8,11]`, 23-block PE-Lang은 `[5,11,17,22]`를 고정 사용한다. CLS token이 없는 SigLIP은 가짜 token을 만들지 않고 공식 decoder의 `readout_type="ignore"`를 사용한다. 나머지 backbone은 `project` readout으로 실제 CLS를 합친다. Decoder의 reassemble channel은 embedding dimension에 맞춰 `(D/8,D/4,D/2,D)`로 설정하며, 네 scale을 bottom-up fusion한 뒤 입력 해상도 pixel logits를 생성한다.
 
 \[
 \mathcal{L}_{upper} = \mathcal{L}_{BCE}(M, M^*) + \mathcal{L}_{Dice}(M, M^*)
 \]
+
+기본 가중치는 `bce_weight=1.0`, `dice_weight=1.0`이다.
 
 ## 8. 학습·평가 흐름
 
@@ -279,9 +315,12 @@ flowchart LR
     S --> TE["Test 20%"]
     ES["Experiment seed 42 / 24 / 12"] --> TR
     TR --> E["50 epochs, batch 8, accumulation 1"]
-    E --> BV["Select best checkpoint by validation patch-grid positive IoU"]
+    E --> BV{"Select best epoch"}
+    BV --> WM["Weak MIL: minimum validation CE loss"]
+    BV --> UB["Upperbound: maximum validation pixel IoU"]
     VA --> BV
-    BV --> VT["Select threshold on validation"]
+    WM --> VT["Select threshold on validation"]
+    UB --> VT
     VT --> FT["Apply fixed validation threshold to test"]
     TE --> FT
     FT --> J["Per-run metrics/history"]
@@ -290,7 +329,7 @@ flowchart LR
 
 Split membership은 학습 seed와 무관하게 seed 1234로 고정된다. Seed 42, 24, 12는 model initialization, train sampling order, optimization randomness, 그리고 augmentation을 켰 경우의 augmentation randomness에만 영향을 준다. 기본 LoRA runner는 train augmentation을 켜지 않는다. Validation과 test loader는 shuffle하지 않는다.
 
-모든 regime의 실제 mini-batch와 effective batch는 8이며 gradient accumulation은 1이다. Weak-MIL checkpoint는 validation patch-grid positive IoU로 선택한다. 그 뒤 grid threshold와 pixel threshold를 validation에서 각각 선택하고 test에 고정 적용한다. 최종 primary endpoint는 validation-selected pixel threshold에서의 positive-sample test pixel IoU이다. Test 결과를 보고 checkpoint나 threshold를 다시 선택하지 않는다.
+모든 regime의 실제 mini-batch와 effective batch는 8이며 gradient accumulation은 1이다. Weak-MIL checkpoint는 validation CE loss 최솟값으로, PatchSeg/DPT checkpoint는 validation positive-sample pixel IoU 최댓값으로 선택한다. 그 뒤 grid threshold와 pixel threshold를 validation에서 각각 선택하고 test에 고정 적용한다. 최종 primary endpoint는 validation-selected pixel threshold에서의 positive-sample test pixel IoU이다. Test 결과를 보고 checkpoint나 threshold를 다시 선택하지 않는다.
 
 현재 optimizer 설정은 다음과 같다.
 
@@ -298,9 +337,20 @@ Split membership은 학습 seed와 무관하게 seed 1234로 고정된다. Seed 
 |---|---|---|---:|---:|
 | Frozen Cached | MIL head | head `3e-4` | `1e-4` | `0.0` |
 | LoRA r=4/r=8 | encoder LoRA + MIL head | LoRA `1e-4`, head `3e-4` | `1e-4` | `0.2` |
-| Upperbound | PatchSeg/DPT head | head `3e-4` | `1e-4` | N/A |
+| Upperbound Frozen | PatchSeg/DPT head | head `3e-4` | `1e-4` | N/A |
+| Upperbound LoRA r=4/r=8 | encoder LoRA + PatchSeg/DPT head | LoRA `1e-4`, head `3e-4` | `1e-4` | N/A |
 
 즉 batch 크기와 auxiliary objective 설정은 맞춰져 있지만 Frozen Cached와 LoRA의 CE label smoothing은 현재 완전히 같지 않다. 순수한 backbone adaptation 효과만 주장하려면 이 차이를 통일하거나 ablation으로 보고해야 한다.
+
+### 재현성과 저장 계약
+
+- 각 Python process는 실험 seed와 같은 `PYTHONHASHSEED`, `CUBLAS_WORKSPACE_CONFIG=:4096:8`, CPU math thread 1개로 시작한다.
+- PyTorch deterministic algorithm을 `warn_only=False`로 강제하고 cuDNN benchmark와 TF32를 끈다.
+- Train/validation/test DataLoader는 독립적인 seeded generator와 worker seed function을 사용한다.
+- 완료 timing이 GPU 배정을 바꾸지 않도록 job identity의 stable hash로 물리 GPU를 결정한다. OOM retry는 더 큰 compatible GPU 집합에서 다시 결정한다.
+- EUPE/TIPSv2 repository commit과 checkpoint SHA-256을 `setup_models.sh`에서 검증한다. TIPS repository 내의 공식 checkpoint와 runtime에 영향을 주지 않는 로컬 변경은 보존하되, `pytorch/` runtime source가 변경된 경우는 실험을 중단한다.
+- 모든 epoch에 `epoch_NNN.adapter.pt`를 저장한다. Frozen은 head와 선택적 projector, LoRA는 LoRA A/B·head·선택적 projector, UB는 dense head와 해당하는 LoRA A/B만 포함하며 frozen base weight는 저장하지 않는다.
+- `checkpoint_index.json`은 모든 epoch 파일과 validation 선택 기준, best epoch을 기록한다. Metrics에는 재현성 schema, Python/CUDA/cuDNN/PyTorch 정보, GPU 식별자와 공식 asset pin을 남긴다.
 
 ## 9. 결과를 비교하는 방법
 
@@ -311,6 +361,6 @@ Split membership은 학습 seed와 무관하게 seed 1234로 고정된다. Seed 
 3. PatchSeg–DPT 비교: 같은 dense-mask Upperbound 안에서만 비교한다.
 4. Weak-MIL–Upperbound 비교: 동일 supervision 비교가 아니라 image-label 학습과 dense-mask 상한의 격차로 해석한다.
 5. `nce`–`nce_balanced` 비교: objective 수식은 같지만 batch sampling과 CE class exposure가 다른 sampling ablation으로 해석한다.
-6. 최종 보고: seed 42, 24, 12의 mean, sample SD, 개별 run을 함께 제시한다.
+6. 최종 보고: Frozen/Upperbound-Frozen은 seed 42, 24, 12의 mean·sample SD·개별 run을 함께 제시한다. LoRA/Upperbound-LoRA는 seed 42 단일 run이므로 분산 추정 없이 개별 결과로 보고한다.
 
 최종 `experiment_results.json`은 각 run의 전체 metrics·history·sampling metadata와 regime/backbone/head/objective별 분석을 하나의 패키지로 저장한다.
