@@ -12,6 +12,7 @@ from torch.utils.data import DataLoader
 
 from .data import (
     DEFAULT_SPLIT_SEED,
+    SPATIAL_SPLIT_VERSION,
     FeatureDataset,
     BalancedBatchSampler,
     TileImageDataset,
@@ -178,12 +179,15 @@ def _collate_features(batch: list[dict[str, object]]) -> dict[str, object]:
 
 
 def feature_cache_path(output_dir: Path, encoder_name: str, img_size: int, split_seed: int) -> Path:
-    return output_dir / "features" / f"{encoder_name}_img{img_size}_split{split_seed}.pt"
+    return output_dir / "features" / (
+        f"{encoder_name}_img{img_size}_split{split_seed}_{SPATIAL_SPLIT_VERSION}.pt"
+    )
 
 
 def dpt_feature_cache_path(output_dir: Path, encoder_name: str, img_size: int, split_seed: int) -> Path:
     return output_dir / "dpt_features" / (
-        f"{encoder_name}_img{img_size}_split{split_seed}_{DPT_FEATURE_CACHE_VERSION}.pt"
+        f"{encoder_name}_img{img_size}_split{split_seed}_{SPATIAL_SPLIT_VERSION}_"
+        f"{DPT_FEATURE_CACHE_VERSION}.pt"
     )
 
 

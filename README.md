@@ -51,8 +51,11 @@ Run the complete reproducible pipeline—environment sync, enabled regimes, and 
 
 The default experiment seed order is `42 24 12` for Frozen and Upperbound-Frozen.
 MIL-LoRA and Upperbound-LoRA use representative seed `42` only. Online Frozen is disabled by default. Dataset membership is deliberately independent
-of those seeds: train/validation/test use one stratified split generated with
-`SPLIT_SEED=1234`, and validation/test loaders never shuffle. Override experiment
+of those seeds: overlapping tiles are first joined into spatial components, then
+whole components are assigned to train/validation/test with `SPLIT_SEED=1234`.
+This produces 149/31/33 samples on the included dataset, keeps both labels in every
+split, and guarantees that no source-image pixels are shared across splits.
+Validation/test loaders never shuffle. Override experiment
 seeds with `SEEDS`, for example `SEEDS="42" ./run_exp.sh`.
 
 ## Composable training API

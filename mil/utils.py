@@ -10,7 +10,7 @@ import numpy as np
 import torch
 
 
-REPRODUCIBILITY_VERSION = "strict_seeded_factories_pinned_assets_stable_gpu_v1"
+REPRODUCIBILITY_VERSION = "strict_seeded_factories_pinned_assets_spatial_split_v2"
 OFFICIAL_ASSET_PINS = {
     "eupe_repository_commit": "f6cdf04d82b97009941a27e9bed3ca17ac7e0366",
     "eupe_weights_sha256": "fcdb6b9e1c467962bb0a50b983d0fb4cec56674f32fc51d3359001677abc6922",

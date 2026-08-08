@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+import itertools
 import math
 import random
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Sequence
@@ -17,6 +19,8 @@ from torchvision.transforms import v2
 
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".tif", ".tiff"}
 DEFAULT_SPLIT_SEED = 1234
+SPATIAL_SPLIT_VERSION = "overlap_components_v1"
+_TILE_COORDINATE_PATTERN = re.compile(r"(?:^|_)y(?P<y>\d+)_x(?P<x>\d+)(?:[_.]|$)")
 
 
 def seed_data_worker(worker_id: int) -> None:
@@ -387,10 +391,138 @@ def _stratified_fallback_split(
     return splits
 
 
-def _resolve_split_source(data_root: Path, labels_by_name: dict[str, int], seed: int) -> tuple[dict[str, set[str]], str]:
+def _rectangles_overlap(left: tuple[int, int, int, int], right: tuple[int, int, int, int]) -> bool:
+    left_x, left_y, left_width, left_height = left
+    right_x, right_y, right_width, right_height = right
+    return (
+        max(left_x, right_x) < min(left_x + left_width, right_x + right_width)
+        and max(left_y, right_y) < min(left_y + left_height, right_y + right_height)
+    )
+
+
+def _spatial_overlap_components(images: Sequence[dict[str, object]]) -> list[set[str]] | None:
+    """Group tiles transitively when their source-image footprints overlap.
+
+    Returning ``None`` means the filenames do not expose source coordinates, in
+    which case callers may use the legacy sample-level fallback.
+    """
+    rectangles: list[tuple[int, int, int, int]] = []
+    names: list[str] = []
+    for image in sorted(images, key=lambda item: str(item["file_name"])):
+        name = str(image["file_name"])
+        match = _TILE_COORDINATE_PATTERN.search(name)
+        if match is None:
+            return None
+        rectangles.append(
+            (
+                int(match.group("x")),
+                int(match.group("y")),
+                int(image["width"]),
+                int(image["height"]),
+            )
+        )
+        names.append(name)
+
+    parents = list(range(len(names)))
+
+    def find(index: int) -> int:
+        while parents[index] != index:
+            parents[index] = parents[parents[index]]
+            index = parents[index]
+        return index
+
+    def union(left: int, right: int) -> None:
+        left_root = find(left)
+        right_root = find(right)
+        if left_root != right_root:
+            parents[right_root] = left_root
+
+    for left in range(len(rectangles)):
+        for right in range(left + 1, len(rectangles)):
+            if _rectangles_overlap(rectangles[left], rectangles[right]):
+                union(left, right)
+
+    components: dict[int, set[str]] = {}
+    for index, name in enumerate(names):
+        components.setdefault(find(index), set()).add(name)
+    return sorted(components.values(), key=lambda values: min(values))
+
+
+def _spatial_group_split(
+    images: Sequence[dict[str, object]],
+    seed: int,
+    ratios: tuple[float, float, float] = (0.6, 0.2, 0.2),
+) -> dict[str, set[str]] | None:
+    components = _spatial_overlap_components(images)
+    if components is None:
+        return None
+    if len(components) < 3:
+        raise ValueError(
+            "Leakage-free train/val/test splitting requires at least three disconnected "
+            f"spatial tile groups, but found {len(components)}."
+        )
+
+    labels = {str(image["file_name"]): int(image["binary_label"]) for image in images}
+    group_counts = [
+        (len(component), sum(labels[name] == 0 for name in component), sum(labels[name] == 1 for name in component))
+        for component in components
+    ]
+    totals = tuple(sum(values[index] for values in group_counts) for index in range(3))
+    split_names = ("train", "val", "test")
+
+    def score(assignment: tuple[int, ...]) -> float:
+        counts = [[0, 0, 0] for _ in split_names]
+        for split_index, values in zip(assignment, group_counts, strict=True):
+            for index, value in enumerate(values):
+                counts[split_index][index] += value
+        if any(values[0] == 0 for values in counts):
+            return float("inf")
+        value = 0.0
+        for split_index, ratio in enumerate(ratios):
+            for count_index, total in enumerate(totals):
+                if total:
+                    value += ((counts[split_index][count_index] - total * ratio) / total) ** 2
+        # When the data permits it, strongly prefer keeping both classes in every split.
+        if totals[1] and totals[2]:
+            value += 10.0 * sum(counts[index][1] == 0 or counts[index][2] == 0 for index in range(3))
+        return value
+
+    if len(components) <= 12:
+        candidates = itertools.product(range(3), repeat=len(components))
+    else:
+        rng = random.Random(seed)
+        candidates = (tuple(rng.randrange(3) for _ in components) for _ in range(100_000))
+
+    best_score = float("inf")
+    best_assignments: list[tuple[int, ...]] = []
+    for assignment in candidates:
+        candidate_score = score(assignment)
+        if candidate_score < best_score - 1e-12:
+            best_score = candidate_score
+            best_assignments = [assignment]
+        elif abs(candidate_score - best_score) <= 1e-12:
+            best_assignments.append(assignment)
+    if not best_assignments:
+        raise ValueError("Could not construct a non-empty leakage-free spatial split.")
+    assignment = random.Random(seed).choice(best_assignments)
+    splits = {name: set() for name in split_names}
+    for split_index, component in zip(assignment, components, strict=True):
+        splits[split_names[split_index]].update(component)
+    return splits
+
+
+def _resolve_split_source(
+    data_root: Path,
+    images: Sequence[dict[str, object]],
+    seed: int,
+) -> tuple[dict[str, set[str]], str]:
     folder_splits = _split_dirs(data_root)
     if folder_splits:
         return folder_splits, "folders"
+    spatial_splits = _spatial_group_split(images, seed)
+    if spatial_splits is not None:
+        return spatial_splits, f"spatial_{SPATIAL_SPLIT_VERSION}_seed{seed}"
+    labels_by_name = {str(image["file_name"]): int(image["binary_label"]) for image in images}
     return _stratified_fallback_split(labels_by_name, seed), f"stratified_6_2_2_fallback_seed{seed}"
 
 
@@ -403,8 +535,7 @@ def build_records(
     coco = load_coco_annotations(annotation_path)
 
     images = coco["images"]
-    labels_by_name = {image["file_name"]: int(image["binary_label"]) for image in images}
-    splits, split_source = _resolve_split_source(data_root, labels_by_name, split_seed)
+    splits, split_source = _resolve_split_source(data_root, images, split_seed)
     image_paths = {path.name: path for path in image_root.rglob("*") if path.suffix.lower() in IMAGE_SUFFIXES}
 
     records: list[TileRecord] = []

@@ -19,9 +19,12 @@ only the final patch-token grid.
 
 Primary endpoint: positive-sample test pixel IoU at the pixel threshold selected on validation.
 
-All rows use the same stratified 60/20/20 train/validation/test membership generated
-once from split seed `1234`. The repeated seeds affect model initialization, training
-shuffle, augmentation, and optimization only; they never change validation or test membership.
+All rows use the same leakage-free spatial train/validation/test membership generated
+once from split seed `1234`. Tiles whose 1024-pixel source footprints overlap are
+joined transitively and assigned as one component, yielding 149/31/33 samples on
+this dataset with no shared source pixels across splits. The repeated seeds affect
+model initialization, training shuffle, augmentation, and optimization only; they
+never change validation or test membership.
 LoRA and UB-LoRA intentionally use only representative seed 42; this policy is
 declared in the corresponding shell scripts.
 
