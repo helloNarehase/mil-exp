@@ -16,6 +16,7 @@ Standalone code for weakly supervised MIL localization experiments, LoRA adaptat
 - `scripts/run_lora.sh`: LoRA rank-4 and rank-8 grid.
 - `scripts/run_upperbound.sh`: dense-mask patchseg/DPT reference grid.
 - `scripts/setup_models.sh`: official EUPE/TIPSv2 repositories and required weights.
+- `scratch.sh`: every pretrained backbone/head combination with a freshly initialized, untrained head.
 - `analysis/analyze_regimes.py`: matched regime/backbone/head analysis.
 - `experiment_results.json`: single generated package containing every completed run and analysis.
 - `EXPERIMENT_MATRIX.md`: valid comparison blocks and metric definition.
@@ -149,6 +150,18 @@ To run one regime at a time, review `configs/default.env`, then use:
 ./scripts/run_upperbound.sh
 ./scripts/run_lora.sh
 ```
+
+To measure the random-initialization baseline without a single optimizer step, run:
+
+```bash
+./scratch.sh
+```
+
+This evaluates all 7 pretrained frozen encoders with all 4 heads (`abmil`,
+`transmil`, `patchseg`, and `dpt`) on the unshuffled train, validation, and test
+splits. The 28 combinations are written together to `scratch_random.yml`.
+Override the initialization seed with `SCRATCH_SEED` or narrow the same shared
+`BACKBONES`, `MIL_HEADS`, and `DENSE_HEADS` variables used by the other runners.
 
 For a matched frozen-versus-LoRA runner comparison:
 
