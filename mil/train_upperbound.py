@@ -207,8 +207,8 @@ def online_model_metadata(model: ExperimentModel) -> dict[str, Any]:
     encoder_trainable, encoder_total = trainable_parameter_count(model.encoder)
     head_trainable, head_total = trainable_parameter_count(model.head)
     return {
-        "lora_rank": encoder.metadata()["lora_rank"],
-        "lora_linear_layers": encoder.metadata()["lora_linear_layers"],
+        "lora_rank": model.encoder.metadata()["lora_rank"],
+        "lora_linear_layers": model.encoder.metadata()["lora_linear_layers"],
         "encoder_trainable_params": encoder_trainable,
         "encoder_total_params": encoder_total,
         "head_trainable_params": head_trainable,

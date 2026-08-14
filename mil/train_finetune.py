@@ -280,8 +280,8 @@ def model_metadata(model: ExperimentModel, tuning: str) -> dict[str, Any]:
         "encoder_total_params": encoder_total,
         "head_trainable_params": head_trainable,
         "head_total_params": head_total,
-        "lora_rank": encoder.metadata()["lora_rank"],
-        "lora_linear_layers": encoder.metadata()["lora_linear_layers"],
+        "lora_rank": model.encoder.metadata()["lora_rank"],
+        "lora_linear_layers": model.encoder.metadata()["lora_linear_layers"],
         "trainable_params": trainable,
         "total_params": total,
     }
