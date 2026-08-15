@@ -8,8 +8,27 @@ from torch import nn
 
 
 ProjectorKind = Literal["nce", "lejepa"]
+ProjectionType = Literal["mlp", "identity"]
 INFO_NCE_VERSION = "attention_selected_intra_bag_pairs_v2_shared_projector"
+INFO_NCE_DIRECT_VERSION = "attention_selected_intra_bag_pairs_v2_direct_512d"
 SIGREG_VERSION = "fixed_token_budget_projected_v1"
+SIGREG_DIRECT_VERSION = "all_tokens_direct_512d_v1"
+
+
+def is_direct_objective(objective: str) -> bool:
+    return objective in {"nce_direct", "lejepa_direct"}
+
+
+def info_nce_version_for(objective: str) -> str | None:
+    if not objective.startswith("nce"):
+        return None
+    return INFO_NCE_DIRECT_VERSION if objective == "nce_direct" else INFO_NCE_VERSION
+
+
+def sigreg_version_for(objective: str) -> str | None:
+    if not objective.startswith("lejepa"):
+        return None
+    return SIGREG_DIRECT_VERSION if objective == "lejepa_direct" else SIGREG_VERSION
 
 
 class ProjectionMLP(nn.Module):
@@ -27,18 +46,19 @@ class ProjectionMLP(nn.Module):
 
 
 class Projector(nn.Module):
-    """Learned projection and objective-specific regularization policy."""
+    """Optional projection and objective-specific regularization policy."""
 
     def __init__(
         self,
         kind: ProjectorKind,
         input_dim: int = 512,
         output_dim: int = 128,
+        projection_type: ProjectionType = "mlp",
         weight: float = 0.1,
         temperature: float = 0.07,
         top_k_percent: float = 0.1,
         negative_tokens: int = 128,
-        tokens_per_bag: int = 128,
+        tokens_per_bag: int | None = 128,
         lejepa_num_slices: int = 128,
         lejepa_t_max: float = 3.0,
         lejepa_n_points: int = 17,
@@ -46,13 +66,20 @@ class Projector(nn.Module):
         super().__init__()
         if kind not in {"nce", "lejepa"}:
             raise ValueError(f"Unknown projector kind: {kind}")
+        if projection_type not in {"mlp", "identity"}:
+            raise ValueError(f"Unknown projection type: {projection_type}")
         self.kind = kind
+        self.projection_type = projection_type
         self.weight = weight
         self.temperature = temperature
         self.top_k_percent = top_k_percent
         self.negative_tokens = negative_tokens
         self.tokens_per_bag = tokens_per_bag
-        self.projection = ProjectionMLP(input_dim, output_dim)
+        self.projection = (
+            ProjectionMLP(input_dim, output_dim)
+            if projection_type == "mlp"
+            else nn.Identity()
+        )
         self.regularizer = None
         if kind == "lejepa" and weight > 0:
             self.regularizer = build_lejepa_loss(
@@ -142,9 +169,11 @@ def info_nce_loss(
 def sample_projected_tokens(
     features: torch.Tensor,
     projector: nn.Module,
-    tokens_per_bag: int,
+    tokens_per_bag: int | None,
 ) -> torch.Tensor:
     projected = projector(features.float())
+    if tokens_per_bag is None:
+        return projected.flatten(0, 1)
     budget = min(tokens_per_bag, projected.shape[1])
     if budget < projected.shape[1]:
         indices = torch.randperm(projected.shape[1], device=projected.device)[:budget]

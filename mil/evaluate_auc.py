@@ -560,7 +560,7 @@ def discover_runs_from_dirs(root: Path) -> list[dict[str, Any]]:
 
                 parsed = None
                 for model_name in ("abmil", "transmil"):
-                    for objective in ("none", "nce", "nce_balanced", "lejepa"):
+                    for objective in ("none", "nce", "nce_balanced", "lejepa", "nce_direct", "lejepa_direct"):
                         suffix = f"_{model_name}_{objective}"
                         if prefix.endswith(suffix):
                             parsed = (prefix[: -len(suffix)], model_name, objective)
@@ -669,7 +669,7 @@ def discover_runs_from_dirs(root: Path) -> list[dict[str, Any]]:
                     parsed = None
                     for model_name in ("abmil", "transmil"):
                         for tuning_name in ("full", "lora4", "lora8"):
-                            for objective in ("none", "nce", "nce_balanced", "lejepa"):
+                            for objective in ("none", "nce", "nce_balanced", "lejepa", "nce_direct", "lejepa_direct"):
                                 suffix = f"_{model_name}_{tuning_name}_{objective}"
                                 if prefix.endswith(suffix):
                                     parsed = (
@@ -766,7 +766,7 @@ def summarize_results(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def make_markdown_report(summaries: list[dict[str, Any]]) -> str:
     def sort_key(s):
         group_ord = {"frozen": 0, "finetune": 1, "upperbound": 2}.get(s["group"], 3)
-        tuning_ord = {"frozen": 0, "none": 1, "nce": 2, "nce_balanced": 3, "lejepa": 4, "full": 5, "lora4": 6, "lora8": 7}.get(s["tuning"], 8)
+        tuning_ord = {"frozen": 0, "none": 1, "nce": 2, "nce_balanced": 3, "nce_direct": 4, "lejepa": 5, "lejepa_direct": 6, "full": 7, "lora4": 8, "lora8": 9}.get(s["tuning"], 10)
         return (group_ord, s["encoder"], s["model"], tuning_ord)
 
     sorted_summaries = sorted(summaries, key=sort_key)

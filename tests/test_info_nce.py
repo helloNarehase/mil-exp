@@ -4,6 +4,7 @@ import pytest
 import torch
 from torch import nn
 
+from mil.projectors import Projector
 from mil.train import ContrastiveProjectionHead, info_nce_loss, sample_projected_tokens
 
 
@@ -77,3 +78,24 @@ def test_shared_projector_produces_signed_fixed_budget_sigreg_features() -> None
     assert projected.shape == (3 * 32, 8)
     assert (projected < 0).any()
     assert features.grad is not None
+
+
+def test_direct_projector_is_identity_and_has_no_trainable_parameters() -> None:
+    features = torch.randn(2, 16, 512, requires_grad=True)
+    projector = Projector("nce", projection_type="identity")
+
+    projected = projector(features)
+    projected.square().mean().backward()
+
+    torch.testing.assert_close(projected, features)
+    assert sum(parameter.numel() for parameter in projector.parameters()) == 0
+    assert features.grad is not None
+
+
+def test_direct_sigreg_token_path_preserves_every_token() -> None:
+    features = torch.randn(3, 196, 512)
+
+    direct = sample_projected_tokens(features, nn.Identity(), tokens_per_bag=None)
+
+    assert direct.shape == (3 * 196, 512)
+    torch.testing.assert_close(direct, features.flatten(0, 1))

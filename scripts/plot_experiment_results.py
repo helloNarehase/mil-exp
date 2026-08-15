@@ -84,7 +84,9 @@ def method_label(row: dict[str, str], *, include_group: bool = True) -> str:
         "none": "BCE",
         "nce": "InfoNCE",
         "nce_balanced": "InfoNCE Balanced",
+        "nce_direct": "InfoNCE Direct",
         "lejepa": "LeJEPA",
+        "lejepa_direct": "LeJEPA Direct",
     }.get(row["tuning"], row["tuning"])
     label = f"{row['encoder']} / {model} / {tuning}"
     if not include_group:

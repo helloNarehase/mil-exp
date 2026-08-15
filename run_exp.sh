@@ -9,6 +9,9 @@ export SEEDS="${SEEDS:-42 24 12}"
 export LORA_SEED="${LORA_SEED:-42}"
 export SPLIT_SEED="${SPLIT_SEED:-1234}"
 export EXPERIMENT_PYTHON="${EXPERIMENT_PYTHON:-$EXPERIMENT_ROOT/.venv/bin/python}"
+# Existing projected-objective runs keep their original names and are reused by
+# --skip-completed; only these new direct variants are added to the sweep.
+export OBJECTIVES="${OBJECTIVES:-none nce nce_balanced lejepa nce_direct lejepa_direct}"
 
 echo "[1/4] Syncing the locked Python environment"
 uv sync --dev --frozen

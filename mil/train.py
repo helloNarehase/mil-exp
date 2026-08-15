@@ -33,8 +33,11 @@ from .projectors import (
     ProjectionMLP as ContrastiveProjectionHead,
     Projector,
     build_lejepa_loss as _build_lejepa_loss,
+    info_nce_version_for,
     info_nce_loss,
+    is_direct_objective,
     sample_projected_tokens,
+    sigreg_version_for,
 )
 from .tasks import MILTask
 from .trainer import OptimizerConfig, Trainer
@@ -78,9 +81,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--objective",
         nargs="+",
-        choices=["none", "nce", "nec", "nce_balanced", "lejepa"],
+        choices=["none", "nce", "nec", "nce_balanced", "lejepa", "nce_direct", "lejepa_direct"],
         default=["none"],
-        help="Sweep none, seeded-shuffle NCE, balanced-batch NCE, and/or LeJEPA.",
+        help="Sweep projected/direct NCE and LeJEPA/SIGReg variants.",
     )
     parser.add_argument("--objective-weight", type=float, default=0.1, help="Weight for the selected auxiliary objective.")
     parser.add_argument(
@@ -143,13 +146,14 @@ def parse_args() -> argparse.Namespace:
         parser.error("--info-nce-negative-tokens must be >= 1 when NCE is enabled.")
     if nce_enabled and args.objective_weight > 0.0 and args.info_nce_projection_dim < 1:
         parser.error("--info-nce-projection-dim must be >= 1 when NCE is enabled.")
-    if "lejepa" in args.objectives and args.objective_weight > 0.0 and args.lejepa_num_slices <= 0:
+    lejepa_enabled = any(objective.startswith("lejepa") for objective in args.objectives)
+    if lejepa_enabled and args.objective_weight > 0.0 and args.lejepa_num_slices <= 0:
         parser.error("--lejepa-num-slices must be > 0 when LeJEPA is enabled.")
     if "lejepa" in args.objectives and args.objective_weight > 0.0 and args.lejepa_tokens_per_bag <= 0:
         parser.error("--lejepa-tokens-per-bag must be > 0 when LeJEPA is enabled.")
-    if "lejepa" in args.objectives and args.objective_weight > 0.0 and args.lejepa_t_max <= 0.0:
+    if lejepa_enabled and args.objective_weight > 0.0 and args.lejepa_t_max <= 0.0:
         parser.error("--lejepa-t-max must be > 0 when LeJEPA is enabled.")
-    if "lejepa" in args.objectives and args.objective_weight > 0.0 and args.lejepa_n_points % 2 != 1:
+    if lejepa_enabled and args.objective_weight > 0.0 and args.lejepa_n_points % 2 != 1:
         parser.error("--lejepa-n-points must be odd when LeJEPA is enabled.")
     if args.info_nce_weight is not None and args.info_nce_weight < 0.0:
         parser.error("--info-nce-weight must be >= 0.")
@@ -453,9 +457,9 @@ def load_completed_frozen_result(
     }
     if any(result.get(key) != value for key, value in expected.items()):
         return None
-    if objective.startswith("nce") and result.get("info_nce_version") != INFO_NCE_VERSION:
+    if objective.startswith("nce") and result.get("info_nce_version") != info_nce_version_for(objective):
         return None
-    if objective == "lejepa" and result.get("sigreg_version") != SIGREG_VERSION:
+    if objective.startswith("lejepa") and result.get("sigreg_version") != sigreg_version_for(objective):
         return None
     if result.get("reproducibility_version") != REPRODUCIBILITY_VERSION:
         return None
@@ -519,15 +523,17 @@ def run_experiment(
     grid_size = tuple(cache["grid_size"])
     objective_weight = 0.0 if objective == "none" else args.objective_weight
     projector_factory = None
-    if objective.startswith("nce") or objective == "lejepa":
+    if objective.startswith("nce") or objective.startswith("lejepa"):
+        direct = is_direct_objective(objective)
         projector_factory = lambda: Projector(
             "nce" if objective.startswith("nce") else "lejepa",
             output_dim=args.info_nce_projection_dim,
+            projection_type="identity" if direct else "mlp",
             weight=objective_weight,
             temperature=args.info_nce_temp,
             top_k_percent=args.info_nce_top_k_percent,
             negative_tokens=args.info_nce_negative_tokens,
-            tokens_per_bag=args.lejepa_tokens_per_bag,
+            tokens_per_bag=None if objective == "lejepa_direct" else args.lejepa_tokens_per_bag,
             lejepa_num_slices=args.lejepa_num_slices,
             lejepa_t_max=args.lejepa_t_max,
             lejepa_n_points=args.lejepa_n_points,
@@ -571,7 +577,10 @@ def run_experiment(
             "model": model_name,
             "regime": "frozen",
             "objective": objective,
-            "projection_dim": args.info_nce_projection_dim if objective != "none" else None,
+            "projection_dim": (
+                512 if is_direct_objective(objective)
+                else args.info_nce_projection_dim if objective != "none" else None
+            ),
         },
         on_epoch=report_epoch,
     )
@@ -591,16 +600,18 @@ def run_experiment(
         "info_nce_temp": args.info_nce_temp,
         "info_nce_top_k_percent": args.info_nce_top_k_percent,
         "info_nce_negative_tokens": args.info_nce_negative_tokens,
-        "info_nce_projection_dim": args.info_nce_projection_dim,
-        "info_nce_version": INFO_NCE_VERSION if objective.startswith("nce") else None,
-        "sigreg_version": SIGREG_VERSION if objective == "lejepa" else None,
+        "info_nce_projection_dim": None if is_direct_objective(objective) else args.info_nce_projection_dim,
+        "auxiliary_projection": "identity" if is_direct_objective(objective) else "mlp" if objective != "none" else None,
+        "auxiliary_output_dim": 512 if is_direct_objective(objective) else args.info_nce_projection_dim if objective != "none" else None,
+        "info_nce_version": info_nce_version_for(objective),
+        "sigreg_version": sigreg_version_for(objective),
         "batch_size": args.batch_size,
         "effective_batch_size": args.batch_size,
         "train_sampling": sampling_scheme,
         "balanced_class_draws_per_epoch": len(train_loader) * (args.batch_size // 2) if objective == "nce_balanced" else None,
         "lejepa_num_slices": args.lejepa_num_slices,
         "lejepa_t_max": args.lejepa_t_max,
-        "lejepa_tokens_per_bag": args.lejepa_tokens_per_bag,
+        "lejepa_tokens_per_bag": None if objective == "lejepa_direct" else args.lejepa_tokens_per_bag,
         "lejepa_n_points": args.lejepa_n_points,
         "split_source": cache["split_source"],
         "img_size": cache["img_size"],

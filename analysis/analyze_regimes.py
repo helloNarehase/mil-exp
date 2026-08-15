@@ -12,13 +12,13 @@ from typing import Any, Iterable
 
 
 FROZEN_PATTERN = re.compile(
-    r"^(?P<backbone>.+)_(?P<head>abmil|transmil)_(?P<objective>none|nce|nce_balanced|lejepa)_seed(?P<seed>\d+)$"
+    r"^(?P<backbone>.+)_(?P<head>abmil|transmil)_(?P<objective>none|nce|nce_balanced|lejepa|nce_direct|lejepa_direct)_seed(?P<seed>\d+)$"
 )
 UPPER_PATTERN = re.compile(
     r"^(?P<backbone>.+)_(?P<head>dpt|patchseg)_(?P<tuning>frozen|lora4|lora8)_seed(?P<seed>\d+)$"
 )
 LORA_PATTERN = re.compile(
-    r"^(?P<backbone>.+)_(?P<head>abmil|transmil)_lora(?P<rank>4|8)_(?P<objective>none|nce|nce_balanced|lejepa)_seed(?P<seed>\d+)$"
+    r"^(?P<backbone>.+)_(?P<head>abmil|transmil)_lora(?P<rank>4|8)_(?P<objective>none|nce|nce_balanced|lejepa|nce_direct|lejepa_direct)_seed(?P<seed>\d+)$"
 )
 
 RESULT_ROOTS = (
@@ -84,6 +84,11 @@ def build_results_package(root: Path, analysis: dict[str, Any]) -> dict[str, Any
             "nce_variants": {
                 "nce": "seeded_random_without_replacement",
                 "nce_balanced": "balanced_50_50_with_epoch_resampling",
+                "nce_direct": "seeded_random_without_replacement; identity projection",
+            },
+            "sigreg_variants": {
+                "lejepa": "learned 128d projection; fixed 128-token budget",
+                "lejepa_direct": "identity 512d projection; all tokens",
             },
         },
         "coverage": {

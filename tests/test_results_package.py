@@ -42,6 +42,11 @@ def test_package_collects_all_regimes_and_preserves_metrics(tmp_path: Path) -> N
         "nce_variants": {
             "nce": "seeded_random_without_replacement",
             "nce_balanced": "balanced_50_50_with_epoch_resampling",
+            "nce_direct": "seeded_random_without_replacement; identity projection",
+        },
+        "sigreg_variants": {
+            "lejepa": "learned 128d projection; fixed 128-token budget",
+            "lejepa_direct": "identity 512d projection; all tokens",
         },
     }
     assert package["coverage"] == {

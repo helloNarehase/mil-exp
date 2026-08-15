@@ -4,7 +4,9 @@ import json
 import types
 
 from mil.models import DPT_IMPLEMENTATION_VERSION
+from mil.projectors import INFO_NCE_DIRECT_VERSION
 from mil.train import INFO_NCE_VERSION, load_completed_frozen_result
+from mil.train_finetune import load_completed_result
 from mil.train_upperbound import load_completed_upperbound_result
 from mil.utils import REPRODUCIBILITY_VERSION
 
@@ -79,3 +81,19 @@ def test_upperbound_skip_invalidates_old_dpt_but_reuses_current_version(tmp_path
     )
     (run_dir / "metrics.json").write_text(json.dumps(metrics), encoding="utf-8")
     assert load_completed_upperbound_result(run_dir, "dpt", "frozen", cache, args) == metrics
+
+
+def test_finetune_skip_distinguishes_direct_and_projected_nce(tmp_path) -> None:
+    run_dir = tmp_path / "direct"
+    run_dir.mkdir()
+    metrics = {
+        "batch_size": 8,
+        "grad_accum_steps": 1,
+        "objective": "nce_direct",
+        "info_nce_version": INFO_NCE_DIRECT_VERSION,
+        "reproducibility_version": REPRODUCIBILITY_VERSION,
+    }
+    (run_dir / "metrics.json").write_text(json.dumps(metrics), encoding="utf-8")
+
+    assert load_completed_result(run_dir, False, 8, 1, "nce_direct") == metrics
+    assert load_completed_result(run_dir, False, 8, 1, "nce") is None
